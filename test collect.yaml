@@ -1,0 +1,134 @@
+version: "1"
+
+name: Browser Extension Evidence Collection
+
+description: >
+  Collect suspicious browser extension evidence from Windows and macOS
+  endpoints. Create a Case, archive the extension directory, retrieve
+  the evidence via Elastic Defend get-file, and enrich the case.
+  No remediation is performed.
+
+enabled: true
+tags:
+  - security
+  - dfir
+  - evidence
+  - browser-extension
+  
+triggers:
+  - type: manual
+  - type: scheduled
+    with:
+      every: 24h
+
+consts:
+  zip_wait: 30s
+steps:
+  - name: detect_extensions
+    type: elasticsearch.esql.query
+    with:
+      query: |
+        FROM logs-endpoint.events.file-*
+        | WHERE @timestamp > NOW() - 24 hours
+        | WHERE file.name LIKE "*_*.crx"
+        | EVAL extension_id = MV_FIRST(
+            SPLIT(
+              REPLACE(TO_LOWER(file.name),".crx",""),
+              "_"
+            )
+          )
+        | WHERE LENGTH(extension_id) == 32
+        | STATS
+            hosts = COUNT_DISTINCT(agent.id),
+            agent_id = MAX(agent.id),
+            file_path = MAX(file.path),
+            host_id = MAX(host.id)
+          BY extension_id
+        | WHERE hosts == 1
+
+  - name: create_case
+    type: cases.createCase
+    with:
+      title: "Browser Extension Evidence Collection"
+      owner: securitySolution
+      severity: medium
+      tags:
+        - extension
+        - dfir
+        - evidence
+
+  - name: foreach_extension
+    type: foreach
+    foreach: "{{ steps.detect_extensions.output.values }}"
+
+    steps:
+      - name: build_context
+        type: data.set
+        with:
+          extension_id: "{{ foreach.item[0] }}"
+          agent_id: "{{ foreach.item[2] }}"
+          install_path: "{{ foreach.item[3] }}"
+          host_id: "{{ foreach.item[4] }}"
+      - name: archive_extension
+        type: kibana.request
+        with:
+          method: POST
+          path: /api/endpoint/action/execute
+          body:
+            agent_type: endpoint
+            endpoint_ids:
+              - "{{ steps.build_context.output.agent_id }}"
+            case_ids:
+              - "{{ steps.create_case.output.case.id }}"
+            comment: "Collect extension evidence"
+            parameters:
+              command: >
+                powershell.exe -NoProfile -ExecutionPolicy Bypass
+                -Command "
+                Compress-Archive
+                -LiteralPath '{{ steps.build_context.output.install_path }}'
+                -DestinationPath
+                'C:\Windows\Temp\{{ steps.build_context.output.extension_id }}.zip'
+                -Force
+                "
+      - name: wait_zip
+        type: wait
+        with:
+          duration: 30s
+
+      - name: retrieve_evidence
+        type: kibana.request
+        with:
+          method: POST
+          path: /api/endpoint/action/get_file
+          body:
+            agent_type: endpoint
+            endpoint_ids:
+              - "{{ steps.build_context.output.agent_id }}"
+            case_ids:
+              - "{{ steps.create_case.output.case.id }}"
+            comment: "Retrieve extension evidence"
+            parameters:
+              path: >
+                C:\Windows\Temp\
+                {{ steps.build_context.output.extension_id }}.zip
+
+      - name: enrich_case
+        type: cases.addComment
+        with:
+          case_id: "{{ steps.create_case.output.case.id }}"
+          comment: |
+            ## Browser Extension Evidence
+            Extension ID:
+            {{ steps.build_context.output.extension_id }}
+            Host:
+            {{ steps.build_context.output.host_id }}
+            Agent:
+            {{ steps.build_context.output.agent_id }}
+            Source Path:
+            {{ steps.build_context.output.install_path }}
+            Evidence archive collected using Elastic Defend Get File.
+            Download:
+            Security → Endpoints → Response Actions History
+            Password: Elastic 
+            elastic

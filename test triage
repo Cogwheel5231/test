@@ -1,0 +1,123 @@
+# =====================================================
+# ACCOUNT COMPROMISE
+# =====================================================
+
+- name: tag_account_compromise
+  type: if
+  condition: >
+    threat.technique.subtechnique.id : (
+      "T1078" or
+      "T1078.004" or
+      "T1110" or
+      "T1110.001" or
+      "T1110.003" or
+      "T1528" or
+      "T1539" or
+      "T1550.001" or
+      "T1550.004" or
+      "T1556.006" or
+      "T1557"
+    )
+  steps:
+    - name: add_tag_account_compromise
+      type: cases.addTags
+      with:
+        case_id: "{{ steps.create_a_case.output.case.id }}"
+        tags:
+          - account-compromise
+          - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id }}"
+
+# =====================================================
+# vulnerability-exploitation
+# =====================================================
+
+- name: tag_ad_compromise
+  type: if
+  condition: >
+    threat.technique.subtechnique.id : (
+	"T1190" or 
+	"T1210" or 
+	"T1068" or 
+	"T1187" or 
+	"T1550.003" or
+	"T1649" or 
+	"T1558.001" or 
+	"T1558.002" or 
+	"T1558.003" or 
+	"T1558.004"or 
+	"T1003.006"
+    )
+  steps:
+    - name: add_tag_ad_compromise
+      type: cases.addTags
+      with:
+        case_id: "{{ steps.create_a_case.output.case.id }}"
+        tags:
+          - active-directory-compromise
+          - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id }}"
+
+# =====================================================
+# MALWARE
+# =====================================================
+
+- name: tag_malware
+  type: if
+  condition: >
+    threat.technique.subtechnique.id : (
+      "T1059" or
+      "T1105" or
+      "T1204" or
+      "T1218" or
+      "T1486"
+    )
+  steps:
+    - name: add_tag_malware
+      type: cases.addTags
+      with:
+        case_id: "{{ steps.create_a_case.output.case.id }}"
+        tags:
+          - malware
+          - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id }}"
+
+# =====================================================
+# PHISHING
+# =====================================================
+
+- name: tag_phishing
+  type: if
+  condition: >
+    threat.technique.subtechnique.id : (
+      "T1566" or
+      "T1566.001" or
+      "T1566.002" or
+      "T1598"
+    )
+  steps:
+    - name: add_tag_phishing
+      type: cases.addTags
+      with:
+        case_id: "{{ steps.create_a_case.output.case.id }}"
+        tags:
+          - phishing
+          - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id }}"
+
+# =====================================================
+# EXFILTRATION
+# =====================================================
+
+- name: tag_exfiltration
+  type: if
+  condition: >
+    threat.technique.subtechnique.id : (
+      "T1041" or
+      "T1020" or
+      "T1567"
+    )
+  steps:
+    - name: add_tag_exfiltration
+      type: cases.addTags
+      with:
+        case_id: "{{ steps.create_a_case.output.case.id }}"
+        tags:
+          - exfiltration
+          - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id }}"

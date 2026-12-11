@@ -11,6 +11,7 @@ consts:
   index_serveur: "logs-windows.forwarded-*"
   index_system: "logs-system.system-*"
   index_entra: "logs-entityanalytics_entra_id.entity-*"
+  index_vuln: "logs-m365_defender.vulnerability-*"
   heure: "now-720h"
   marge: "24h"
   finmail: "@siem.loc"
@@ -186,6 +187,49 @@ steps:
             condition: "steps.deja_commentee.output.total : 0"
             steps:
 
+              # Vulnérabilités Defender de TOUS les postes de l'alerte (une seule requête, un bucket par poste)
+              - name: vuln_alerte
+                type: elasticsearch.request
+                if: "foreach.item._source.m365_defender.incident.alert.evidence.hostName : *"
+                on-failure:
+                  continue: true
+                with:
+                  method: POST
+                  path: "/{{ consts.index_vuln }}/_search"
+                  body:
+                    size: 0
+                    query:
+                      bool:
+                        filter:
+                          - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+                          - terms:
+                              host.name: "${{ foreach.item._source.m365_defender.incident.alert.evidence | map: 'hostName' | compact | join: ',' | downcase | split: ',' | uniq }}"
+                    aggs:
+                      par_hote:
+                        terms: { field: host.name, size: 20 }
+                        aggs:
+                          cve_total: { cardinality: { field: vulnerability.id } }
+                          severity:
+                            range:
+                              field: m365_defender.vulnerability.cvss_score
+                              keyed: true
+                              ranges:
+                                - { key: critical, from: 9 }
+                                - { key: high, from: 7, to: 9 }
+                                - { key: medium, from: 4, to: 7 }
+                                - { key: low, from: 0.1, to: 4 }
+                                - { key: none, to: 0.1 }
+                            aggs:
+                              cve: { cardinality: { field: vulnerability.id } }
+                          unknown:
+                            missing: { field: m365_defender.vulnerability.cvss_score }
+                            aggs:
+                              cve: { cardinality: { field: vulnerability.id } }
+                          top_cve:
+                            terms: { field: vulnerability.id, size: 3, order: { max_cvss: desc } }
+                            aggs:
+                              max_cvss: { max: { field: m365_defender.vulnerability.cvss_score } }
+
               - name: Ajout_comentaire
                 type: cases.addComment
                 with:
@@ -249,7 +293,11 @@ steps:
                     | Santé | {{ evidence.health_status | default: '-' }} |
                     | Onboarding | {{ evidence.onboarding_status | default: '-' }} |
                     | Première apparition | {{ evidence.first_seen_datetime | default: '-' }} |
-                    {% endif %}{% endfor %}{% endcapture %}{% if machines != blank %}{{ machines }}{% else %}Aucune machine dans les preuves Defender.{% endif %}
+                    {% assign h = evidence.hostName | downcase %}{% assign trouve = false %}{% for vb in steps.vuln_alerte.output.aggregations.par_hote.buckets %}{% assign k = vb.key | downcase %}{% if k == h %}{% assign trouve = true %}{% assign v = vb %}{% endif %}{% endfor %}{% if steps.vuln_alerte.error %}| Vulnérabilités | Collecte en erreur |
+                    {% elsif trouve %}| Vulnérabilités (CVE) | **{{ v.cve_total.value }}** - Critical {{ v.severity.buckets.critical.cve.value }} / High {{ v.severity.buckets.high.cve.value }} / Medium {{ v.severity.buckets.medium.cve.value }} / Low {{ v.severity.buckets.low.cve.value }} / None {{ v.severity.buckets.none.cve.value }} / Sans score {{ v.unknown.cve.value }} |
+                    | Top CVE | {% for c in v.top_cve.buckets %}{{ c.key }} ({{ c.max_cvss.value }}){% unless forloop.last %}, {% endunless %}{% endfor %} |
+                    {% else %}| Vulnérabilités (CVE) | 0 (aucune donnée Defender depuis {{ consts.heure }}) |
+                    {% endif %}{% endif %}{% endfor %}{% endcapture %}{% if machines != blank %}{{ machines }}{% else %}Aucune machine dans les preuves Defender.{% endif %}
 
                     ## IOC
                     {% assign ip_ext = "" %}{% assign ip_prv = "" %}{% assign domaines = "" %}{% assign urls_mail = "" %}{% assign urls_prv = "" %}{% assign agents = "" %}{% for evidence in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence.lastExternalIpAddress %}{% assign ip_ext = ip_ext | append: evidence.lastExternalIpAddress | append: "|" %}{% endif %}{% if evidence.ip_address %}{% assign ip_prv = ip_prv | append: evidence.ip_address | append: "|" %}{% endif %}{% if evidence.p1_sender.domain_name %}{% assign domaines = domaines | append: evidence.p1_sender.domain_name | append: "|" %}{% endif %}{% for d in evidence.p1_sender.domain_names %}{% assign domaines = domaines | append: d | append: "|" %}{% endfor %}{% for url in evidence.urls %}{% assign urls_mail = urls_mail | append: url | append: "|" %}{% endfor %}{% if evidence.url %}{% assign urls_prv = urls_prv | append: evidence.url | append: "|" %}{% endif %}{% if evidence.user_account.userAgent %}{% assign agents = agents | append: evidence.user_account.userAgent | append: "|" %}{% endif %}{% endfor %}{% assign ip_src = foreach.item._source.source.ip | join: ", " %}{% assign ip_ext = ip_ext | split: "|" | uniq | join: ", " %}{% assign ip_prv = ip_prv | split: "|" | uniq | join: ", " %}{% assign domaines = domaines | split: "|" | uniq | join: ", " %}{% assign urls_mail = urls_mail | split: "|" | uniq | join: ", " %}{% assign urls_prv = urls_prv | split: "|" | uniq | join: ", " %}{% assign agents = agents | split: "|" | uniq | join: ", " %}

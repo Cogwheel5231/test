@@ -1,0 +1,674 @@
+name: Investigation_Automatique_Incident
+description: Récuperation case XDR , enrichissement, shynthèse case ,auto triage 
+enabled: true
+tags: [forensic, identification, defender]
+
+consts:
+  defender_incident: "logs-m365_defender.incident-*"
+  index_forti: "logs-fortinet_fortigate.log-*"
+  index_cisco: "logs-cisco_ise.log-*"
+  index_endpoint: "logs-system.security-*"
+  index_serveur: "logs-windows.forwarded-*"
+  index_system: "logs-system.system-*"
+  index_entra: "logs-entityanalytics_entra_id.entity-*"
+  heure: "now-720h"
+  marge: "24h"
+  finmail: "@siem.loc"
+  fermer_si_resolu: false
+
+triggers:
+  - type: alert
+
+steps:
+  - name: identifier_incident
+    type: elasticsearch.search
+    with:
+      index: "{{ consts.defender_incident }}"
+      size: 1
+      sort:
+        - _score: { order: desc }
+        - "@timestamp": { order: desc }
+      query:
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+          should:
+            - term: { m365_defender.incident.alert.incident_id: "{{ event.alerts[0].m365_defender.incident.alert.incident_id }}" }
+            - term: { m365_defender.incident.alert.id: "{{ event.alerts[0].m365_defender.incident.alert.id }}" }
+            - term: { m365_defender.incident.alert.title: "{{ event.rule.name }}" }
+          minimum_should_match: 1
+
+  - name: read_defender
+    type: elasticsearch.search
+    with:
+      index: "{{ consts.defender_incident }}"
+      size: 100
+      collapse:
+        field: "m365_defender.incident.alert.id"
+      sort:
+        - "@timestamp": { order: desc }
+      query:
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+            - term: { m365_defender.incident.alert.incident_id: "{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}" }
+
+  - name: has_incident
+    type: if
+    condition: "steps.read_defender.output.hits.total.value > 0"
+    else:
+      - name: log_pas_incident
+        type: console
+        with:
+          message: "Aucun incident Defender pour '{{ event.rule.name }}' depuis {{ consts.heure }} : pas de case."
+    steps:
+
+      - name: trouver_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      - name: nouveau_case
+        type: if
+        condition: "steps.trouver_case.output.total : 0"
+        steps:
+          - name: create_a_case
+            type: cases.createCase
+            with:
+              title: "MDE #{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+              description: |
+                Case automatique créé par le workflow {{ workflow.name }}
+                - Incident Defender : {{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }} - {{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.display_name }}
+                - Règle Kibana      : {{ event.rule.name }} ({{ event.rule.id }})
+                - Alerte Kibana     : {{ event.alerts[0]._id }}
+                - Date (UTC)        : {{ now | date: '%Y-%m-%d %H:%M:%S' }}
+                - Exécution         : {{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions
+              owner: securitySolution
+              tags:
+                - Automatic
+                - "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+
+      - name: attacher_alerte
+        type: cases.addAlerts
+        on-failure:
+          continue: true
+        with:
+          case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
+          alerts:
+            - alertId: "{{ event.alerts[0]._id }}"
+              index: "{{ event.alerts[0]._index }}"
+              rule:
+                id: "{{ event.rule.id }}"
+                name: "{{ event.rule.name }}"
+
+      - name: Create_a_case_boucle
+        type: foreach
+        foreach: "${{ steps.read_defender.output.hits.hits }}"
+        steps:
+          - name: tag_account_compromise
+            type: if
+            condition: >
+              foreach.item._source.threat.technique.subtechnique.id : (T1078* or T1110* or T1528 or T1539 or T1557* or "T1550.001" or "T1550.004" or "T1556.006")
+            steps:
+              - name: add_tag_account_compromise
+                type: cases.addTags
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id }}"
+                  tags:
+                    - account-compromise
+                    - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | first }}"
+          ##malware
+          - name: tag_malware
+            type: if
+            condition: >
+              foreach.item._source.threat.technique.subtechnique.id : (T1059* or T1105 or T1204* or T1218* or T1486)
+            steps:
+              - name: add_tag_malware
+                type: cases.addTags
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id }}"
+                  tags:
+                    - malware
+                    - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | first }}"
+
+          ##exfiltration
+          - name: tag_exfiltration
+            type: if
+            condition: >
+              foreach.item._source.threat.technique.subtechnique.id : (T1041 or T1020* or T1567*)
+            steps:
+              - name: add_tag_exfiltration
+                type: cases.addTags
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id }}"
+                  tags:
+                    - exfiltration
+                    - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | first }}"
+
+          ##vulnerability_exploitation
+          - name: tag_vulnerability_exploitation
+            type: if
+            condition: >
+              foreach.item._source.threat.technique.subtechnique.id : (T1190 or T1210 or T1068)
+            steps:
+              - name: add_tag_vulnerability_exploitation
+                type: cases.addTags
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id }}"
+                  tags:
+                    - vulnerability-exploitation
+                    - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | first }}"
+          ##phishing
+          - name: tag_phishing
+            type: if
+            condition: >
+              foreach.item._source.threat.technique.subtechnique.id : (T1566* or T1598*)
+            steps:
+              - name: add_tag_phishing
+                type: cases.addTags
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id }}"
+                  tags:
+                    - phishing
+                    - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | first }}"
+                    
+          - name: deja_commentee
+            type: cases.findCases
+            with:
+              owner: "securitySolution"
+              tags: "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
+              perPage: 1
+
+          - name: alerte_nouvelle
+            type: if
+            condition: "steps.deja_commentee.output.total : 0"
+            steps:
+
+              - name: Ajout_comentaire
+                type: cases.addComment
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
+                  comment: |
+                    ## Alerte {{ foreach.item._source.m365_defender.incident.alert.title }}
+                    - Lien Defender : {{ foreach.item._source.m365_defender.incident.alert.incident_web_url.original }}
+
+                    ## Résumé
+                    | Champ | Valeur |
+                    |---------|---------|
+                    | Incident | {{ foreach.item._source.m365_defender.incident.display_name }} |
+                    | Severity | {{ foreach.item._source.m365_defender.incident.severity }} |
+                    | Status | {{ foreach.item._source.m365_defender.incident.status }} |
+                    | Alert ID (Defender) | {{ foreach.item._source.m365_defender.incident.alert.id }} |
+                    | Incident ID | {{ foreach.item._source.m365_defender.incident.alert.incident_id }} |
+                    | Alerte Elastic déclencheuse | {{ event.alerts[0]._id }} |
+
+                    ## Impact
+                    {% assign upns = "" %}{% for e in foreach.item._source.m365_defender.incident.alert.evidence %}{% if e.user_account.user_principal_name %}{% unless upns contains e.user_account.user_principal_name %}{% assign upns = upns | append: e.user_account.user_principal_name | append: "," %}{% endunless %}{% endif %}{% endfor %}{% assign nb_upn = upns | split: "," | size %}
+                    | Champ | Valeur | Champ | Valeur |
+                    |---------|---------|---------|---------|
+                    | Source de détection | {{ foreach.item._source.event.provider }} | Alertes dans l'incident | {{ steps.read_defender.output.hits.hits | size }} |
+                    | MITRE | {{ foreach.item._source.threat.technique.subtechnique.id | join: ", " }} | Utilisateurs impactés (UPN) | {{ nb_upn }} |
+                    | Tactique | {{ foreach.item._source.threat.tactic.name | join: ", " }} | Machines concernées | {{ foreach.item._source.related.hosts | size }} |
+                    | Time | {{ foreach.item._source['@timestamp'] }} | Comptes liés (related.user) | {{ foreach.item._source.related.user | size }} |
+                    | Gravité | {{ foreach.item._source.m365_defender.incident.severity }} | Première activité | {{ foreach.item._source.m365_defender.incident.alert.first_activity_datetime }} |
+                    | Status | {{ foreach.item._source.m365_defender.incident.status }} | Dernière activité | {{ foreach.item._source.m365_defender.incident.alert.last_activity_datetime }} |
+
+                    ## User
+                    {% assign vus = "," %}{% capture lignes_user %}{% for evidence in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence.user_account.account_name %}{% assign sam = evidence.user_account.account_name %}{% assign cle = "," | append: sam | append: "," %}{% unless vus contains cle %}{% assign vus = vus | append: sam | append: "," %}| {{ evidence.display_name | default: evidence.user_account.display_name | default: '-' }} | {{ evidence.user_account.user_principal_name | default: '-' }} | {% for evidence2 in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence2.user_account.account_name == sam %}{% if evidence2.user_account.user_principal_name contains sam %}{{ evidence2.user_account.user_principal_name }}{% break %}{% endif %}{% endif %}{% endfor %} | {{ sam }} |
+                    {% endunless %}{% endif %}{% endfor %}{% endcapture %}{% if lignes_user != blank %}| USER | MAIL | MAIL INTERNE | SAMAccountName |
+                    |------|------|------|------|
+                    {{ lignes_user | strip }}{% else %}Aucun compte dans les preuves Defender.{% endif %}
+
+                    {% assign internes = "" %}{% assign externes = "" %}{% assign noms = "" %}{% assign sams = "" %}{% for compte in foreach.item._source.related.user %}{% if compte contains '@' %}{% if compte contains consts.finmail %}{% assign internes = internes | append: compte | append: "|" %}{% else %}{% assign externes = externes | append: compte | append: "|" %}{% endif %}{% elsif compte contains ' ' %}{% assign noms = noms | append: compte | append: "|" %}{% elsif compte contains 'S-1-5-' %}{% elsif compte.size < 21 %}{% assign sams = sams | append: compte | downcase | append: "|" %}{% endif %}{% endfor %}{% assign internes = internes | split: "|" | uniq | join: ", " %}{% assign externes = externes | split: "|" | uniq | join: ", " %}{% assign noms = noms | split: "|" | uniq | join: ", " %}{% assign sams = sams | split: "|" | uniq | join: ", " %}
+                    {% if internes != "" or externes != "" %}#### Mails liés
+                    {% if internes != "" %}- Interne : {{ internes }}
+                    {% endif %}{% if externes != "" %}- Externe : {{ externes }}
+                    {% endif %}{% endif %}
+                    {% if noms != "" %}#### Noms liés
+                    {{ noms }}
+                    {% endif %}
+                    {% if sams != "" %}#### sAMAccountName liés
+                    {{ sams }}
+                    {% endif %}
+                    {% if foreach.item._source.source.user.name %}Compte source : {{ foreach.item._source.source.user.name }}{% endif %}
+
+                    ## Machine
+                    {% capture machines %}{% for evidence in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence.hostName %}
+                    ### {{ evidence.hostName }}
+                    | Champ | Valeur |
+                    |---------|---------|
+                    | IP | {{ evidence.lastIpAddress | default: '-' }} |
+                    | TAG | {{ evidence.tags | join: ", " | default: '-' }} |
+                    | OS | {{ evidence.os_platform | default: foreach.item._source.host.os.name | default: '-' }} |
+                    | VERSION | {{ evidence.version | default: foreach.item._source.host.os.version | default: '-' }} |
+                    | Domaine | {{ evidence.dnsDomain | default: '-' }} |
+                    | Groupe | {{ evidence.rbac_group.name | default: '-' }} |
+                    | MDE ID | {{ evidence.mde_device_id | default: '-' }} |
+                    | Santé | {{ evidence.health_status | default: '-' }} |
+                    | Onboarding | {{ evidence.onboarding_status | default: '-' }} |
+                    | Première apparition | {{ evidence.first_seen_datetime | default: '-' }} |
+                    {% endif %}{% endfor %}{% endcapture %}{% if machines != blank %}{{ machines }}{% else %}Aucune machine dans les preuves Defender.{% endif %}
+
+                    ## IOC
+                    {% assign ip_ext = "" %}{% assign ip_prv = "" %}{% assign domaines = "" %}{% assign urls_mail = "" %}{% assign urls_prv = "" %}{% assign agents = "" %}{% for evidence in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence.lastExternalIpAddress %}{% assign ip_ext = ip_ext | append: evidence.lastExternalIpAddress | append: "|" %}{% endif %}{% if evidence.ip_address %}{% assign ip_prv = ip_prv | append: evidence.ip_address | append: "|" %}{% endif %}{% if evidence.p1_sender.domain_name %}{% assign domaines = domaines | append: evidence.p1_sender.domain_name | append: "|" %}{% endif %}{% for d in evidence.p1_sender.domain_names %}{% assign domaines = domaines | append: d | append: "|" %}{% endfor %}{% for url in evidence.urls %}{% assign urls_mail = urls_mail | append: url | append: "|" %}{% endfor %}{% if evidence.url %}{% assign urls_prv = urls_prv | append: evidence.url | append: "|" %}{% endif %}{% if evidence.user_account.userAgent %}{% assign agents = agents | append: evidence.user_account.userAgent | append: "|" %}{% endif %}{% endfor %}{% assign ip_src = foreach.item._source.source.ip | join: ", " %}{% assign ip_ext = ip_ext | split: "|" | uniq | join: ", " %}{% assign ip_prv = ip_prv | split: "|" | uniq | join: ", " %}{% assign domaines = domaines | split: "|" | uniq | join: ", " %}{% assign urls_mail = urls_mail | split: "|" | uniq | join: ", " %}{% assign urls_prv = urls_prv | split: "|" | uniq | join: ", " %}{% assign agents = agents | split: "|" | uniq | join: ", " %}
+                    {% if ip_src != "" %}- IP source : {{ ip_src }}
+                    {% endif %}{% if ip_ext != "" %}- IP externe : {{ ip_ext }}
+                    {% endif %}{% if ip_prv != "" %}- IP (preuves) : {{ ip_prv }}
+                    {% endif %}{% if domaines != "" %}- Domaine expéditeur : {{ domaines }}
+                    {% endif %}{% if urls_mail != "" %}- URL dans le mail : {{ urls_mail }}
+                    {% endif %}{% if urls_prv != "" %}- URL (preuves) : {{ urls_prv }}
+                    {% endif %}{% if agents != "" %}- userAgent : {{ agents }}
+                    {% endif %}{% if ip_src == "" and ip_ext == "" and ip_prv == "" and domaines == "" and urls_mail == "" and urls_prv == "" and agents == "" %}Aucun IOC dans l'alerte.{% endif %}
+
+                    {% capture processus %}{% for evidence in foreach.item._source.m365_defender.incident.alert.evidence %}{% if evidence.process.id %}
+                    | Champ | Valeur |
+                    |---------|---------|
+                    | Process CMD | `{{ evidence.process.command_line }}` |
+                    | Process Time | {{ evidence.process.creation_datetime | default: '-' }} |
+                    | Process ID | {{ evidence.process.id }} |
+                    | Parent | {{ evidence.parent_process.image_file.name | default: '-' }} ({{ evidence.parent_process.id | default: '-' }}) |
+                    {% endif %}{% endfor %}{% endcapture %}{% if processus != blank %}### Processus
+                    {{ processus }}{% endif %}
+
+                    {% if foreach.item._source.file.name %}### File
+                    | Champ | Valeur |
+                    |---------|---------|
+                    | Filename | {{ foreach.item._source.file.name }} |
+                    | FilePath | {{ foreach.item._source.file.path | default: '-' }} |
+                    | Filesize | {{ foreach.item._source.file.size | default: '-' }} |
+                    | HASH SHA1 | {{ foreach.item._source.file.hash.sha1 | default: '-' }} |
+                    | HASH SHA256 | {{ foreach.item._source.file.hash.sha256 | default: '-' }} |
+                    {% endif %}
+
+              - name: tag_alerte
+                type: cases.addTags
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
+                  tags:
+                    - "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
+
+      - name: relire_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      - name: calcul_synchro
+        type: data.set
+        with:
+          synchro: "{% assign src = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign s = src.severity | downcase %}{% if s == 'high' %}{% assign cible = 'high' %}{% elsif s == 'medium' %}{% assign cible = 'medium' %}{% else %}{% assign cible = 'low' %}{% endif %}{% assign cas = steps.relire_case.output.cases[0] %}{% assign a_faire = false %}{% if cible != cas.severity %}{% assign a_faire = true %}{% endif %}{% assign titre = 'MDE #' | append: src.alert.incident_id | append: ' - ' | append: src.display_name %}{% if cas.title != titre %}{% assign a_faire = true %}{% endif %}{% if src.status == 'resolved' %}{% unless cas.tags contains 'defender-resolved' %}{% assign a_faire = true %}{% endunless %}{% endif %}{% if a_faire %}oui{% else %}non{% endif %}"
+
+      - name: synchro_necessaire
+        type: if
+        condition: "variables.synchro : oui"
+        steps:
+          - name: synchro_titre
+            type: cases.setTitle
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              title: "{% assign i = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}MDE #{{ i.alert.incident_id }} - {{ i.display_name }}"
+
+          - name: synchro_sev_high
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: high
+
+          - name: synchro_sev_medium
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: medium
+
+          - name: synchro_sev_low
+            type: cases.setSeverity
+            if: "not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high and not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: low
+
+          - name: fermer_case
+            type: cases.closeCase
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved and consts.fermer_si_resolu : true"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+
+          - name: tag_resolu
+            type: cases.addTags
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              tags: ["defender-resolved"]
+
+          - name: note_synchro
+            type: cases.addComment
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              comment: |
+                {% assign inc = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}
+                ## Synchronisation Defender ({{ now | date: '%Y-%m-%d %H:%M:%S' }} UTC)
+                | Champ | Defender | Case |
+                |---------|---------|---------|
+                | Statut | {{ inc.status }} | {% if inc.status == 'resolved' and consts.fermer_si_resolu %}closed (fermé par le workflow){% else %}{{ steps.relire_case.output.cases[0].status }}{% endif %} |
+                | Sévérité | {{ inc.severity }} | {% assign s = inc.severity | downcase %}{% if s == 'high' %}high{% elsif s == 'medium' %}medium{% else %}low{% endif %} |
+                | Classification | {{ inc.classification | default: '-' }} | - |
+                | Détermination | {{ inc.determination | default: '-' }} | - |
+
+                {% if inc.status == 'resolved' %}Incident résolu dans Defender : {% if consts.fermer_si_resolu %}case fermé automatiquement.{% else %}tag `defender-resolved` ajouté, fermeture à décider par l'analyste.{% endif %}{% endif %}
+                {% if steps.trouver_case.output.total > 0 %}Exécution : {{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions{% endif %}
+
+      - name: enrichissement
+        type: if
+        condition: "steps.trouver_case.output.total : 0"
+        steps:
+
+          - name: fenetre
+            type: data.set
+            with:
+              debut: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'first_activity_datetime' | compact | sort | first | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+              fin: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+
+          - name: agents_elastic
+            type: kibana.request
+            if: "steps.read_defender.output.hits.hits[0]._source.related.hosts : *"
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: /api/fleet/agents
+              query:
+                perPage: 20
+                kuery: 'local_metadata.host.hostname : "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: ''hostName'' | compact | first | downcase }}"'
+
+          - name: collect_identity_entra
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_entra }}"
+              size: 1
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  should:
+                    - term: { user.email: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'user_principal_name' | compact | first }}" }
+                    - term: { user.name: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first }}" }
+                  minimum_should_match: 1
+
+          - name: collect_logons
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4624", "4625", "4648", "4740", "4768", "4769", "4771"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'hostName' | compact | first | downcase }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                aggs:
+                  par_code: { terms: { field: event.code, size: 10 } }
+                  par_compte: { terms: { field: user.name, size: 10 } }
+                  par_ip_source: { terms: { field: source.ip, size: 10 } }
+
+          - name: collect_privileges
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4672", "4728", "4732", "4756"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - term: { user.name: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first }}" }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'hostName' | compact | first | downcase }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                aggs:
+                  par_code: { terms: { field: event.code, size: 10 } }
+
+          - name: collect_antiforensic
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_system }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["1100", "1102", "4719", "104"] }
+                    should:
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'hostName' | compact | first | downcase }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                post_filter:
+                  terms: { event.code: ["1102", "104"] }
+                aggs:
+                  par_code:
+                    terms: { field: event.code, size: 10 }
+                    aggs:
+                      par_compte: { terms: { field: user.name, size: 5, missing: "-" } }
+                      derniere: { max: { field: "@timestamp" } }
+
+          - name: collect_forti_flux
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                      - term: { source.ip: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'lastIpAddress' | compact | first }}" }
+                aggs:
+                  top_destinations: { terms: { field: destination.ip, size: 10 } }
+                  top_pays: { terms: { field: destination.geo.country_iso_code, size: 10 } }
+                  top_ports: { terms: { field: destination.port, size: 10 } }
+
+          - name: collect_forti_vpn
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                      - terms: { fortinet.firewall.action: ["tunnel-up", "tunnel-down"] }
+                    should:
+                      - term: { fortinet.firewall.xauthuser: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first }}" }
+                      - term: { source.user.name: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first }}" }
+                    minimum_should_match: 1
+                aggs:
+                  ip_distantes: { terms: { field: source.ip, size: 10 } }
+                  pays: { terms: { field: source.geo.country_iso_code, size: 10 } }
+
+          - name: collect_cisco_ise
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_cisco }}"
+              size: 10
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  filter:
+                    - range: { "@timestamp": { gte: "{{ variables.debut }}||-{{ consts.marge }}", lte: "{{ variables.fin }}||+{{ consts.marge }}" } }
+                  should:
+                    - term: { user.name: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first }}" }
+                    - term: { host.hostname: { value: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.evidence | map: 'hostName' | compact | first | downcase }}", case_insensitive: true } }
+                  minimum_should_match: 1
+
+          - name: synthese_enrichissement
+            type: cases.addComment
+            with:
+              case_id: "{{ steps.create_a_case.output.case.id }}"
+              comment: |
+                {% assign src = steps.read_defender.output.hits.hits[0]._source %}
+                {% assign hote = src.m365_defender.incident.alert.evidence | map: 'hostName' | compact | first %}
+                {% assign sam = src.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'account_name' | compact | first %}
+                {% assign upn = src.m365_defender.incident.alert.evidence | map: 'user_account' | compact | map: 'user_principal_name' | compact | first %}
+                {% assign ip = src.m365_defender.incident.alert.evidence | map: 'lastIpAddress' | compact | first %}
+                ## Enrichissement automatique
+                Fenêtre interrogée : du {{ variables.debut }} - {{ consts.marge }} au {{ variables.fin }} + {{ consts.marge }} (activité de l'incident, marge de part et d'autre)
+                Pivots : hôte `{{ hote | default: '-' }}` - compte `{{ sam | default: '-' }}` / `{{ upn | default: '-' }}` - IP `{{ ip | default: '-' }}`
+
+                {% assign total_af = 0 %}{% for b in steps.collect_antiforensic.output.aggregations.par_code.buckets %}{% assign total_af = total_af | plus: b.doc_count %}{% endfor %}
+                ### Sources interrogées
+                | Collecte | Index | Résultats | Statut |
+                |---|---|---|---|
+                | Agents Elastic | Fleet API | {{ steps.agents_elastic.output.items.size | default: 0 }} | {% if steps.agents_elastic.error %}Erreur{% else %}OK{% endif %} |
+                | Identité Entra ID | {{ consts.index_entra }} | {{ steps.collect_identity_entra.output.hits.total.value | default: 0 }} | {% if steps.collect_identity_entra.error %}Erreur{% else %}OK{% endif %} |
+                | Logons | {{ consts.index_endpoint }} | {{ steps.collect_logons.output.hits.total.value | default: 0 }} | {% if steps.collect_logons.error %}Erreur{% else %}OK{% endif %} |
+                | Privilèges et groupes | {{ consts.index_endpoint }}, {{ consts.index_serveur }} | {{ steps.collect_privileges.output.hits.total.value | default: 0 }} | {% if steps.collect_privileges.error %}Erreur{% else %}OK{% endif %} |
+                | Journaux et audit | {{ consts.index_endpoint }}, {{ consts.index_system }}, {{ consts.index_serveur }} | {{ total_af }} | {% if steps.collect_antiforensic.error %}Erreur{% else %}OK{% endif %} |
+                | Flux réseau | {{ consts.index_forti }} | {{ steps.collect_forti_flux.output.hits.total.value | default: 0 }} | {% if steps.collect_forti_flux.error %}Erreur{% else %}OK{% endif %} |
+                | VPN | {{ consts.index_forti }} | {{ steps.collect_forti_vpn.output.hits.total.value | default: 0 }} | {% if steps.collect_forti_vpn.error %}Erreur{% else %}OK{% endif %} |
+                | Cisco ISE | {{ consts.index_cisco }} | {{ steps.collect_cisco_ise.output.hits.total.value | default: 0 }} | {% if steps.collect_cisco_ise.error %}Erreur{% else %}OK{% endif %} |
+
+                ### Agents Elastic
+                {% if steps.agents_elastic.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if steps.agents_elastic.output.items.size > 0 %}| Poste | Agent ID | Statut | Policy |
+                |---|---|---|---|
+                {% for ag in steps.agents_elastic.output.items %}| {{ ag.local_metadata.host.hostname }} | {{ ag.id }} | {{ ag.status }} | {{ ag.policy_id }} |
+                {% endfor %}{% else %}Aucun agent Elastic trouvé pour {{ src.related.hosts | join: ', ' | default: 'aucun poste' }}.{% endif %}
+
+                ### Identité Entra ID
+                {% if steps.collect_identity_entra.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% assign ent = steps.collect_identity_entra.output.hits.hits[0]._source %}{% if ent %}`{{ ent.user | json }}`{% else %}Aucune entrée Entra trouvée.{% endif %}
+
+                ### Logons sur le poste ({{ steps.collect_logons.output.hits.total.value | default: 0 }})
+                {% if steps.collect_logons.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if steps.collect_logons.output.aggregations.par_code.buckets.size > 0 %}| Event ID | Signification | Nombre |
+                |---|---|---|
+                {% for b in steps.collect_logons.output.aggregations.par_code.buckets %}| {{ b.key }} | {% case b.key %}{% when '4624' %}Ouverture de session réussie{% when '4625' %}Échec d'ouverture de session{% when '4648' %}Connexion avec identifiants explicites{% when '4740' %}Compte verrouillé{% when '4768' %}Ticket Kerberos (TGT){% when '4769' %}Ticket de service Kerberos{% when '4771' %}Échec de pré-authentification Kerberos{% endcase %} | {{ b.doc_count }} |
+                {% endfor %}
+                | Compte | Nombre |
+                |---|---|
+                {% for b in steps.collect_logons.output.aggregations.par_compte.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                | IP source | Nombre |
+                |---|---|
+                {% for b in steps.collect_logons.output.aggregations.par_ip_source.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}{% else %}Aucun logon trouvé.{% endif %}
+
+                ### Privilèges et groupes ({{ steps.collect_privileges.output.hits.total.value | default: 0 }})
+                {% if steps.collect_privileges.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if steps.collect_privileges.output.aggregations.par_code.buckets.size > 0 %}| Event ID | Signification | Nombre |
+                |---|---|---|
+                {% for b in steps.collect_privileges.output.aggregations.par_code.buckets %}| {{ b.key }} | {% case b.key %}{% when '4672' %}Privilèges spéciaux attribués{% when '4728' %}Ajout à un groupe global{% when '4732' %}Ajout à un groupe local{% when '4756' %}Ajout à un groupe universel{% endcase %} | {{ b.doc_count }} |
+                {% endfor %}{% else %}Aucun événement de privilège.{% endif %}
+
+                ### Anti-forensic ({{ total_af }})
+                {% if steps.collect_antiforensic.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if total_af > 0 %}| Event ID | Signification | Nombre | Comptes | Dernier |
+                |---|---|---|---|---|
+                {% for b in steps.collect_antiforensic.output.aggregations.par_code.buckets %}| {{ b.key }} | {% case b.key %}{% when '1102' %}Journal Sécurité effacé{% when '104' %}Journal système effacé{% when '4719' %}Politique d'audit modifiée{% when '1100' %}Arrêt du service de journalisation{% endcase %} | {{ b.doc_count }} | {% for c in b.par_compte.buckets %}{{ c.key }} ({{ c.doc_count }}){% unless forloop.last %}, {% endunless %}{% endfor %} | {{ b.derniere.value_as_string }} |
+                {% endfor %}
+                {% if steps.collect_antiforensic.output.hits.hits.size > 0 %}Effacements de journaux :
+                {% for h in steps.collect_antiforensic.output.hits.hits %}- {{ h._source.event.code }} {{ h._source['@timestamp'] }} {{ h._source.host.name }} {{ h._source.user.name | default: '-' }}
+                {% endfor %}{% else %}Aucun effacement de journal (1102/104).{% endif %}
+                {% else %}Aucun effacement de journal ni changement d'audit.{% endif %}
+
+                ### Réseau (FortiGate, IP {{ ip | default: '-' }})
+                {% if steps.collect_forti_flux.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if steps.collect_forti_flux.output.aggregations.top_destinations.buckets.size > 0 %}| Destination | Flux |
+                |---|---|
+                {% for b in steps.collect_forti_flux.output.aggregations.top_destinations.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                | Pays | Flux |
+                |---|---|
+                {% for b in steps.collect_forti_flux.output.aggregations.top_pays.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                | Port de destination | Flux |
+                |---|---|
+                {% for b in steps.collect_forti_flux.output.aggregations.top_ports.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                {% else %}Aucun flux FortiGate pour cette IP.{% endif %}
+
+                ### VPN ({{ steps.collect_forti_vpn.output.hits.total.value | default: 0 }})
+                {% if steps.collect_forti_vpn.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% if steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets.size > 0 %}| IP distante | Connexions |
+                |---|---|
+                {% for b in steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                | Pays | Connexions |
+                |---|---|
+                {% for b in steps.collect_forti_vpn.output.aggregations.pays.buckets %}| {{ b.key }} | {{ b.doc_count }} |
+                {% endfor %}
+                {% else %}Aucune connexion VPN pour ce compte.{% endif %}
+
+                ### Cisco ISE ({{ steps.collect_cisco_ise.output.hits.total.value | default: 0 }})
+                {% if steps.collect_cisco_ise.error %}Collecte en erreur : les résultats de cette section sont incomplets (détail dans l'exécution du workflow).{% endif %}
+                {% for h in steps.collect_cisco_ise.output.hits.hits %}- {{ h._source['@timestamp'] }} {{ h._source.user.name }} {{ h._source.host.hostname }} {{ h._source.event.action }} {{ h._source.event.outcome }}
+                {% else %}Aucune authentification réseau trouvée.
+                {% endfor %}

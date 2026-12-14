@@ -238,8 +238,8 @@ connecteur temporairement en http actuellement sur le port 8080
 | - Elastic search 1/2/3  |
 | - Kibana                |
 +------------+------------+
-    |
-    v
+             |
+             v
 +-------------------------+
 |   Connecteur python     |
 |                         |

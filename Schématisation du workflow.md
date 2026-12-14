@@ -230,52 +230,51 @@ ce qui fait 3 chain of custody différente donc une par workflow lancer
 |              | Elastic        | (Bruno, Alexi) |
 
 connecteur temporairement en http actuellement sur le port 8080 
-
-
-              +-------------------------+
-              |          SIEM           |
-              |                         |
-              | - Elastic search 1/2/3  |
-              | - Kibana                |
-              +------------+------------+
-			               |
-                           v
-              +-------------------------+
-              |   Connecteur python     |
-              |                         | 
-              |      script python      |
-              |      port 8080          |     
-		      |      http --> smb       |
-			  |                         |
-	          |     Recois le fichier   |
-	          |      calcul du hash     |
-	          |      connecte smb       |
-              |      depose le fichier  |
-              | calcul du hash sur smb  |
-              +------------+------------+
-                           |
-                           v
-			    +--------------------+
-			    |       SMB          |
-			    | SMB: v3  port: 445 |
-			    | worm               |
-			    |                    |
-			    | /srv/preuves/temp  |
-			    | /srv/preuves/prod  |
-			    |                    |
-			    |script:             |
-			    |suppression 1an temp|
-			    |                    |
-			    | compte:            |
-			    | write/read/copy    |
-			    |   elastic          |
-			    |   alexi/bruno      |
-			    |                    |
-			    | SIEM               |
-			    | audit :            |
-			    | accès\dépot\lecure |
-			    | remove\            |
-			    +--------------------+
+	+-------------------------+
+	|          SIEM           |
+	|                         |
+	| - Elastic search 1/2/3  |
+	| - Kibana                |
+	+------------+------------+
+			   |
+			   v
+	+-------------------------+
+	|   Connecteur python     |
+	|                         |
+	|      script python      |
+	|      port 8080          |
+	|      http --> smb       |
+	|                         |
+	|     Recois le fichier   |
+	|      calcul du hash     |
+	|      connecte smb       |
+	|      depose le fichier  |
+	| calcul du hash sur smb  |
+	+------------+------------+
+			   |
+			   v
+	+--------------------+
+	|       SMB          |
+	| SMB: v3  port: 445 |
+	| worm               |
+	|                    |
+	| /srv/preuves/temp  |
+	| /srv/preuves/prod  |
+	|                    |
+	|script:             |
+	|suppression 1an temp|
+	|                    |
+	| compte:            |
+	| write/read/copy    |
+	|   elastic          |
+	|   alexi/bruno      |
+	|                    |
+	| SIEM               |
+	| audit :            |
+	| accès\dépot\lecure |
+	| remove\            |
+	+--------------------+
+```
 ---
 ## 6. 
 l'identification , va mettre un tag qui sont (Compromission de compte, Malware, Exfiltration de donné ,exploitation de vulnérabilité, phishing)

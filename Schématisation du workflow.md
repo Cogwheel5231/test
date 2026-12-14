@@ -253,29 +253,29 @@ connecteur temporairement en http actuellement sur le port 8080
 |      depose le fichier  |
 | calcul du hash sur smb  |
 +------------+------------+
-            |
-            v
-+--------------------+
-|       SMB          |
-| SMB: v3  port: 445 |
-| worm               |
-|                    |
-| /srv/preuves/temp  |
-| /srv/preuves/prod  |
-|                    |
-|script:             |
-|suppression 1an temp|
-|                    |
-| compte:            |
-| write/read/copy    |
-|   elastic          |
-|   alexi/bruno      |
-|                    |
-| SIEM               |
-| audit :            |
-| accès\dépot\lecure |
-| remove\            |
-+--------------------+
+             |
+             v
+  +--------------------+
+  |       SMB          |
+  | SMB: v3  port: 445 |
+  | worm               |
+  |                    |
+  | /srv/preuves/temp  |
+  | /srv/preuves/prod  |
+  |                    |
+  |script:             |
+  |suppression 1an temp|
+  |                    |
+  | compte:            |
+  | write/read/copy    |
+  |   elastic          |
+  |   alexi/bruno      |
+  |                    |
+  | SIEM               |
+  | audit :            |
+  | accès\dépot\lecure |
+  | remove\            |
+  +--------------------+
 ```
 ---
 ## 6. 

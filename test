@@ -742,4 +742,59 @@ L'ambition n'est donc pas uniquement d'automatiser l'investigation SOC, mais de 
 
 
 
+Objectifs du projet TFE
+Automatisation de l'investigation SOC et de la collecte de preuves numériques
+1. Objectif général
 
+Concevoir et développer une solution automatisée d'investigation SOC et de collecte forensic, permettant d'accélérer l'analyse des incidents de cybersécurité, de préserver les preuves numériques et d'assurer leur intégrité et leur traçabilité tout au long de l'investigation.
+
+La solution s'appuie sur Microsoft Defender XDR, Elasticsearch, Elastic Workflows et une infrastructure de stockage SMB.
+
+2. Objectifs spécifiques
+ID	Objectif	Description
+OBJ-01	Automatiser l'identification des incidents	Exploiter les alertes Microsoft Defender XDR pour extraire les IOC et rechercher automatiquement les événements associés dans le SIEM.
+OBJ-02	Centraliser et préserver les événements SIEM	Exporter les événements par data stream sur une fenêtre de 24 heures avant et après l'incident, puis les conserver dans un dossier dédié sur SMB.
+OBJ-03	Automatiser l'investigation spécialisée	Développer des workflows kit-(type d'incident) permettant d'approfondir les recherches selon les IOC, utilisateurs et machines concernés.
+OBJ-04	Préserver les données volatiles	Intégrer une collecte légère et ciblée sur les endpoints afin de limiter la perte d'informations susceptibles de disparaître.
+OBJ-05	Automatiser la collecte forensic approfondie	Permettre la collecte d'artefacts numériques (EVTX, registre, historique navigateur, etc.) après validation par un analyste habilité.
+OBJ-06	Garantir l'intégrité des preuves	Générer une empreinte SHA-256 pour chaque élément collecté afin de permettre la vérification de son intégrité.
+OBJ-07	Automatiser la traçabilité des preuves	Mettre en place une Chain of Custody centralisée par incident, retraçant les collectes, les accès, les transferts et les vérifications d'intégrité.
+OBJ-08	Intégrer une validation humaine	Utiliser Microsoft Teams pour notifier les analystes, faciliter la qualification des incidents et demander l'autorisation des collectes approfondies.
+OBJ-09	Standardiser les procédures de collecte	Documenter les méthodes de collecte et générer automatiquement des rapports d'exécution pour améliorer leur reproductibilité et leur auditabilité.
+3. Objectifs techniques et critères de réussite
+Objectif	Critère de réussite
+Identification automatique	Extraction des IOC et corrélation des événements SIEM sans intervention manuelle
+Préservation SIEM	Export JSON par data stream avec période, provenance et exhaustivité documentées
+Investigation spécialisée	Exécution des kits adaptés au type d'incident
+Collecte volatile	Récupération des informations disponibles sur l'endpoint avant leur disparition, lorsque la collecte est justifiée
+Collecte forensic	Exécution après autorisation et conservation des artefacts collectés
+Intégrité	Génération et vérification des SHA-256
+Traçabilité	Association de chaque preuve à une opération de collecte documentée
+Validation humaine	Enregistrement des décisions et autorisations des analystes
+Documentation	Procédures versionnées et rapports d'exécution générés automatiquement
+4. Objectifs de qualité
+
+Au-delà des fonctionnalités, le projet vise également à :
+
+Réduire le temps d'investigation en automatisant les recherches et corrélations répétitives.
+Limiter la perte de preuves grâce à une préservation précoce des événements et des données volatiles.
+Assurer la reproductibilité des opérations grâce à des workflows documentés et versionnés.
+Renforcer la fiabilité des preuves par des contrôles d'intégrité et de provenance.
+Maintenir le contrôle humain sur les décisions sensibles.
+Favoriser l'exploitabilité forensic des éléments collectés, sans présumer de leur recevabilité juridique.
+5. Finalité du projet
+
+Le projet vise à établir une continuité entre la détection SOC, l'investigation automatisée et la préservation forensic des preuves numériques.
+
+Il repose sur trois principes fondamentaux :
+
+Automatisation : réduire les interventions manuelles lors des investigations.
+Collecte progressive : adapter la profondeur des investigations à la nature et à la gravité de l'incident.
+Traçabilité : garantir que chaque élément collecté puisse être identifié, vérifié et associé à son historique de conservation.
+Formulation synthétique pour le TFE
+
+Concevoir et implémenter une solution d'orchestration automatisée des investigations de cybersécurité, intégrant l'identification des incidents, la corrélation des événements SIEM, la collecte progressive d'artefacts numériques et la traçabilité des preuves, afin d'améliorer l'efficacité des opérations SOC tout en respectant les bonnes pratiques de l'investigation forensic.
+
+Conseil : pour ton TFE, je conserverais les 9 objectifs spécifiques comme périmètre fonctionnel et je définirais ensuite des indicateurs mesurables : temps moyen d'identification, taux de réussite des collectes, exhaustivité des exports, vérification des empreintes et complétude de la traçabilité.
+
+Cela te permettra de démontrer non seulement que la solution fonctionne, mais aussi quelle valeur concrète elle apporte à un SOC.

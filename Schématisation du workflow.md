@@ -253,8 +253,8 @@ connecteur temporairement en http actuellement sur le port 8080
 |      depose le fichier  |
 | calcul du hash sur smb  |
 +------------+------------+
-     |
-	 v
+            |
+            v
 +--------------------+
 |       SMB          |
 | SMB: v3  port: 445 |

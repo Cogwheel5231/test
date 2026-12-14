@@ -231,7 +231,7 @@ ce qui fait 3 chain of custody différente donc une par workflow lancer
 
 connecteur temporairement en http actuellement sur le port 8080 
 
-```
+
               +-------------------------+
               |          SIEM           |
               |                         |
@@ -276,8 +276,6 @@ connecteur temporairement en http actuellement sur le port 8080
 			    | accès\dépot\lecure |
 			    | remove\            |
 			    +--------------------+
-```
-
 ---
 ## 6. 
 l'identification , va mettre un tag qui sont (Compromission de compte, Malware, Exfiltration de donné ,exploitation de vulnérabilité, phishing)

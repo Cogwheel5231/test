@@ -1,4 +1,3 @@
-
 name: Investigation_Automatique_Incident
 description: Lecture de l'incident Defender, Case, aiguillage vers les kits, enrichissement et synthèse
 enabled: true
@@ -16,8 +15,8 @@ consts:
   marge: "24h"
   finmail: "@siem.loc"
   fermer_si_resolu: false
-  volatile_auto: false          # true = si un kit conclut « critique », l'état du poste est lu par osquery (lecture seule, un seul poste)
-  recepteur_url: "http://10.0.0.112:8080"     # récepteur de preuves : copie locale verrouillée + copie SMB (WORM)
+  volatile_auto: false
+  recepteur_url: "http://10.0.0.112:8080"
 
 settings:
   timeout: 30m
@@ -25,7 +24,6 @@ settings:
     key: "investigation-{{ event.alerts[0].m365_defender.incident.alert.incident_id | default: event.rule.name }}"
     strategy: queue
     max: 1
-
 
 triggers:
   - type: alert
@@ -63,7 +61,6 @@ steps:
           filter:
             - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
             - term: { m365_defender.incident.alert.incident_id: "{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}" }
-
 
   - name: verdict_socle
     type: data.set
@@ -109,14 +106,16 @@ steps:
                 - Automatic
                 - "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
 
-
       - name: case_cible
         type: data.set
         with:
-          alerte_titre: "-"      
+          alerte_titre: "-"
           alerte_id: "-"
-          siem_fait: "non"       
-          echecs: ""             
+          siem_fait: "non"
+          echecs: ""
+          bilan_kits: ""
+          nouvelle_alerte: "non"
+          siem: ""
           obs_vus: "¦{% for observable in steps.trouver_case.output.cases[0].observables %}{{ observable.value }}¦{% endfor %}"
           case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
 
@@ -172,7 +171,6 @@ steps:
           fin: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}"
           fin_iso: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
 
-     
       - name: nommer_preuve
         type: data.set
         with:
@@ -181,11 +179,9 @@ steps:
           empreintes: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% if doc._source.file.hash.sha256 != blank %}{% assign resultat = resultat | append: doc._source.file.hash.sha256 | append: ',' %}{% endif %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
           nom_preuve: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{{ 'MDE-' | append: incident.alert.incident_id | append: '_' | append: incident.display_name | replace: ' - ', '-' | replace: ' & ', '-' | replace: ' ', '-' | replace: \"'\", '-' | replace: '(', '' | replace: ')', '' | strip_newlines }}"
 
-      # Tous les postes, comptes et IP de l'incident (30 au plus) : chercher sur le premier seulement ferait manquer la propagation
       - name: cibles
         type: data.set
         with:
-          # « nom court~,IP,IP, » (un poste peut changer d'adresse), séparés par ¦ ; « pc1 » et « pc1.siem.loc » sont la même machine
           postes_ip: >-
             {%- assign vus = '¦' -%}{%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name | default: element.deviceDnsName -%}{%- if machine != blank -%}{%- assign machine = machine | split: '.' | first | downcase | strip -%}{%- assign cle = '¦' | append: machine | append: '¦' -%}{%- unless vus contains cle -%}{%- assign vus = vus | append: machine | append: '¦' -%}{%- assign ips = ',' -%}{%- for doc_2 in steps.read_defender.output.hits.hits -%}{%- for element_2 in doc_2._source.m365_defender.incident.alert.evidence -%}{%- assign machine_2 = element_2.hostName | default: element_2.host_name | default: element_2.device_dns_name | default: element_2.deviceDnsName | split: '.' | first | downcase | strip -%}{%- if machine_2 == machine -%}{%- assign ip_2 = element_2.lastIpAddress | default: element_2.last_ip_address -%}{%- if ip_2 != blank -%}{%- assign ip_cle = ',' | append: ip_2 | append: ',' -%}{%- unless ips contains ip_cle -%}{%- assign ips = ips | append: ip_2 | append: ',' -%}{%- endunless -%}{%- endif -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- assign resultat = resultat | append: machine | append: '~' | append: ips | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
           comptes_txt: >-
@@ -196,7 +192,6 @@ steps:
       - name: cibles_recherche
         type: data.set
         with:
-          # une seule expression pour tous les noms, courts ou complets, sans tenir compte des majuscules
           postes_motif: >-
             {%- assign resultat = '' -%}{%- assign liste = variables.postes_ip | split: '¦' -%}{%- for element_l in liste limit: 30 -%}{%- assign nombre = element_l | split: '~' | first | remove: '(' | remove: ')' | remove: '|' | remove: '*' | remove: '+' | remove: '?' | remove: '[' | remove: ']' | remove: '{' | remove: '}' | remove: '"' | remove: '#' | remove: '@' | remove: '&' | remove: '<' | remove: '>' | remove: '~' -%}{%- if nombre != blank -%}{%- if resultat != '' -%}{%- assign resultat = resultat | append: '|' -%}{%- endif -%}{%- assign resultat = resultat | append: nombre -%}{%- endif -%}{%- endfor -%}{%- if resultat == '' -%}aucun-poste-connu{%- else -%}({{- resultat -}})([.].*)?{%- endif -%}
           postes_kuery: >-
@@ -209,7 +204,6 @@ steps:
         type: foreach
         on-failure:
           continue: true
-        # Un kit qui plante interrompt l'alerte en cours : on l'écrit dans le Case, puis on passe à la suivante
         iteration-on-failure:
           fallback:
             - name: note_echec_alerte
@@ -228,13 +222,11 @@ steps:
           continue: true
         foreach: "${{ steps.read_defender.output.hits.hits }}"
         steps:
-          # Gardée en variables : le bloc d'échec ci-dessus est écrit hors des étapes de la boucle
           - name: alerte_courante
             type: data.set
             with:
               alerte_titre: "{{ foreach.item._source.m365_defender.incident.alert.title }}"
               alerte_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
-              # Observables : Kibana n'extrait seul que les champs standards (host.name, hash, url). On complète avec l'IP et le compte.
               obs_hote: >-
                 {%- assign alerte_src = foreach.item._source.host.name | join: '¦' -%}{%- if alerte_src == blank -%}{%- for element in foreach.item._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name -%}{%- if machine != blank -%}{{- machine | downcase -}}{%- break -%}{%- endif -%}{%- endfor -%}{%- endif -%}
               obs_ip: >-
@@ -249,7 +241,6 @@ steps:
               tags: "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
               perPage: 1
 
-          # Tout ce qui suit ne tourne qu'UNE fois par alerte Defender
           - name: calcul_deja_alerte
             type: data.set
             with:
@@ -267,8 +258,6 @@ steps:
                 with:
                   nouvelle_alerte: oui
 
-              # Préserver AVANT d'enquêter : le récepteur exporte les événements bruts, un fichier par data stream.
-              # Les kits lancés ensuite n'ajoutent que ce qui n'est pas déjà dans le dossier.
               - name: preserver_siem
                 type: http
                 if: "variables.siem_fait : non"
@@ -403,7 +392,6 @@ steps:
                   tags:
                     - "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
 
-              ##compromission de compte
               - name: tag_account_compromise
                 type: if
                 on-failure:
@@ -447,7 +435,6 @@ steps:
                         - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
                         - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
 
-              ##malware (inclut persistance T1053/T1543/T1547 et C2 T1071/T1573 : Q2 et Q3 du kit)
               - name: tag_malware
                 type: if
                 on-failure:
@@ -491,7 +478,6 @@ steps:
                         - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
                         - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
 
-              ##exfiltration
               - name: tag_exfiltration
                 type: if
                 on-failure:
@@ -535,7 +521,6 @@ steps:
                         - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
                         - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
 
-              ##command-and-control (T1071*, T1573*, T1090*, T1095, T1219, T1572)
               - name: tag_command_and_control
                 type: if
                 on-failure:
@@ -553,7 +538,6 @@ steps:
                         - command-and-control
                         - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
 
-              ##exploitation de vulnérabilité
               - name: tag_vulnerability_exploitation
                 type: if
                 on-failure:
@@ -597,7 +581,6 @@ steps:
                         - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
                         - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
 
-              ##phishing
               - name: tag_phishing
                 type: if
                 on-failure:
@@ -660,11 +643,6 @@ steps:
           tags: "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
           perPage: 1
 
-      # -----------------------------------------------------------------
-      # Traces volatiles : que se passe-t-il sur le poste MAINTENANT ? Elles disparaissent vite, d'où le lancement sans attendre.
-      # Conditions : interrupteur volatile_auto, kit « critique », poste connu, agent en ligne, une seule fois par poste et par Case.
-      # Lecture seule : copier un fichier ou lancer collecte--poste demande toujours l'accord d'un analyste.
-      # -----------------------------------------------------------------
       - name: volatile_cible
         type: data.set
         with:
@@ -958,7 +936,6 @@ steps:
                 aggs:
                   par_ip: { terms: { field: source.ip, size: 60 } }
                   top_destinations: { terms: { field: destination.ip, size: 10 } }
-                  # après l'alerte, destinations vues 5 fois au plus : l'inhabituel, pas le trafic courant
                   apres:
                     filter: { range: { "@timestamp": { gte: "{{ variables.debut_iso }}" } } }
                     aggs:
@@ -1015,7 +992,6 @@ steps:
                     - regexp: { host.hostname: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
                   minimum_should_match: 1
 
-          # Kibana refuse l'ajout d'un tag déjà présent (2e alerte du même incident)
           - name: verdict_deja_pose
             type: data.set
             with:
@@ -1031,17 +1007,12 @@ steps:
               tags:
                 - "verdict-{{ variables.verdict }}"
 
-          # -----------------------------------------------------------------
-          # Conclusion : calculée UNE fois, écrite dans la description du Case (tout en haut) à la première analyse.
-          # Ensuite la description n'est plus touchée : une nouvelle alerte ajoute un commentaire « Mise à jour ».
-          # -----------------------------------------------------------------
           - name: conclure
             type: data.set
             with:
-              # « en cours » dans la description = aucune conclusion n'a encore été écrite (y compris après une exécution interrompue)
               premiere_analyse: "{% assign sortie_relire_case = steps.relire_case.output.cases[0].description %}{% if steps.trouver_case.output.total == 0 or sortie_relire_case contains 'Analyse automatique en cours' %}oui{% else %}non{% endif %}"
               conclusion: |-
-                {% assign source = steps.read_defender.output.hits.hits[0]._source %}{% assign preuves = source.m365_defender.incident.alert.evidence %}{% assign hote = variables.hote %}{% assign ip = variables.ip_poste %}{% assign gravite = 'aucune trace supplémentaire dans les journaux (lire les « non concluant »)' %}{% if variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' or variables.echecs != blank %}{% assign gravite = 'INCONNUE, analyse incomplète' %}{% endif %}{% if variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign gravite = 'SUSPECTE' %}{% endif %}{% if variables.bilan_kits contains 'critique¦' %}{% assign gravite = 'CRITIQUE' %}{% endif %}{% if variables.bilan_kits == blank %}{% unless steps.collect_antiforensic.output.hits.hits[0] %}{% if variables.verdict == 'faux_positif_probable' %}{% assign gravite = 'NON ÉVALUÉE, scénarios non lancés' %}{% else %}{% assign gravite = 'NON ÉVALUÉE, aucun scénario n'a abouti' %}{% endif %}{% endunless %}{% endif %}| Gravité estimée par le kit | Sévérité Defender | Classement Defender | Alertes |
+                {% assign source = steps.read_defender.output.hits.hits[0]._source %}{% assign preuves = source.m365_defender.incident.alert.evidence %}{% assign hote = variables.hote %}{% assign ip = variables.ip_poste %}{% assign gravite = 'aucune trace supplémentaire dans les journaux (lire les « non concluant »)' %}{% if variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' or variables.echecs != blank %}{% assign gravite = 'INCONNUE, analyse incomplète' %}{% endif %}{% if variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign gravite = 'SUSPECTE' %}{% endif %}{% if variables.bilan_kits contains 'critique¦' %}{% assign gravite = 'CRITIQUE' %}{% endif %}{% if variables.bilan_kits == blank %}{% unless steps.collect_antiforensic.output.hits.hits[0] %}{% if variables.verdict == 'faux_positif_probable' %}{% assign gravite = 'NON ÉVALUÉE, scénarios non lancés' %}{% else %}{% assign gravite = 'NON ÉVALUÉE, aucun scénario n’a abouti' %}{% endif %}{% endunless %}{% endif %}| Gravité estimée par le kit | Sévérité Defender | Classement Defender | Alertes |
                 |---|---|---|---|
                 | **{{ gravite }}**{% if variables.premiere_analyse == 'non' %} (nouvelle alerte){% endif %} | {{ variables.signal_severite }} | {% case variables.verdict %}{% when 'reel' %}confirmé{% when 'faux_positif_probable' %}faux positif probable ({{ variables.signal_classification }}, {{ variables.signal_statut }}){% else %}pas encore classé{% endcase %} | {{ steps.read_defender.output.hits.hits | size }} |
 
@@ -1099,10 +1070,6 @@ steps:
                 {% endif %}
                 {{ variables.conclusion }}
 
-          # -----------------------------------------------------------------
-          # Synthèse complète : ce que dit Defender, puis les chiffres de chaque source interrogée.
-          # La description donne la conclusion courte ; ce commentaire garde le détail qui permet de la vérifier.
-          # -----------------------------------------------------------------
           - name: synthese_defender
             type: cases.addComment
             on-failure:
@@ -1199,3 +1166,29 @@ steps:
                       forti_flux: "${{ steps.collect_forti_flux.output }}"
                       forti_vpn: "${{ steps.collect_forti_vpn.output }}"
                       cisco_ise: "${{ steps.collect_cisco_ise.output }}"
+
+          - name: consigner_preuve
+            type: cases.addComment
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                ## Préservation des preuves
+                {% assign sortie_preserver_preuves = steps.preserver_preuves.output %}{% if sortie_preserver_preuves.data %}{% assign sortie_preserver_preuves = sortie_preserver_preuves.data %}{% endif %}{% assign phrase = variables.siem %}{% if phrase.data %}{% assign phrase = phrase.data %}{% endif %}{% assign manque = '' %}{% for operation in sortie_preserver_preuves.chaine %}{% unless operation.smb %}{% assign manque = manque | append: operation.operation | append: ', ' %}{% endunless %}{% endfor %}{% if sortie_preserver_preuves.operation %}{% if sortie_preserver_preuves.smb_copie and sortie_preserver_preuves.smb_sha256_ok and manque != '' %}**ATTENTION : copie SMB absente pour l'opération {{ manque | append: '§' | replace: ', §', '' }}** : ces fichiers n'existent que sur le récepteur.{% elsif sortie_preserver_preuves.smb_copie and sortie_preserver_preuves.smb_sha256_ok %}**Copie sur le partage SMB : oui, relue et identique**{% elsif sortie_preserver_preuves.smb_copie %}**ATTENTION : copie SMB présente mais non conforme** ({{ sortie_preserver_preuves.smb_erreur }}){% else %}**ÉCHEC de la copie SMB** ({{ sortie_preserver_preuves.smb_erreur | default: 'erreur inconnue' }}) : la preuve n'existe que sur le récepteur.{% endif %}
+
+                | Élément | Détail |
+                |---|---|
+                | Dossier | `{{ sortie_preserver_preuves.dossier }}` |
+                | Évènements du SIEM | {% if phrase.etat == 'complet' %}{{ phrase.evenements }}, toutes les recherches sont complètes{% elsif phrase.etat == 'incomplet' %}{{ phrase.evenements }}, **export incomplet** : {{ phrase.detail }}{% else %}**non exportés** : {{ phrase.detail | default: 'le récepteur n’a pas répondu' }}{% endif %} |
+                {% if phrase.etat == 'complet' or phrase.etat == 'incomplet' %}{% unless phrase.fenetre.terminee %}| Fenêtre de 24 h après l'alerte | **pas encore terminée** lors de l'export : elle finit le {{ phrase.fenetre.fin_prevue | date: '%d/%m/%Y %H:%M', 'Europe/Brussels' }} |
+                {% endunless %}{% endif %}{% unless sortie_preserver_preuves.immuable %}| Copie locale | **NON verrouillée** |
+                {% endunless %}{% if steps.lire_rapports.error %}| Rapports du Case | **illisibles, donc absents de la preuve** |
+                {% endif %}| SHA-256 de la dernière opération | `{{ sortie_preserver_preuves.sha256 }}` |
+
+                | N° | Opération | État | Fichiers | Évènements copiés |
+                |---|---|---|---|---|
+                {% for operation in sortie_preserver_preuves.chaine %}| {{ operation.operation }} | {{ operation.type }} | {% if operation.etat == 'complet' %}complet{% else %}**{{ operation.etat }}**{% endif %} | {{ operation.fichiers }} | {{ operation.evenements }} |
+                {% endfor %}
+                _Chaque opération contient l'empreinte de la précédente et celle de ses fichiers : le SHA-256 ci-dessus suffit donc à contrôler tout le dossier. « Évènements copiés » ne compte que les nouveaux : un évènement déjà copié par une opération précédente n'est pas recopié._
+                {% elsif sortie_preserver_preuves.sha256 %}**Récepteur trop ancien** : analyse gardée dans `{{ sortie_preserver_preuves.fichier }}` (SHA-256 `{{ sortie_preserver_preuves.sha256 }}`), mais ni évènements bruts ni chaîne de possession.
+                {% else %}**ÉCHEC de l'envoi au récepteur** ({{ consts.recepteur_url }}) : ces résultats ne sont PAS préservés hors d'Elastic. {% if steps.preserver_preuves.error.message != blank %}Cause : `{{ steps.preserver_preuves.error.message | strip_newlines | truncate: 200 }}`. {% endif %}Vérifier le récepteur, puis déposer les résultats à la main depuis [l'exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions).
+                {% endif %}

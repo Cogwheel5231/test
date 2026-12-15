@@ -1,0 +1,1201 @@
+
+name: Investigation_Automatique_Incident
+description: Lecture de l'incident Defender, Case, aiguillage vers les kits, enrichissement et synthèse
+enabled: true
+tags: [forensic, identification, defender]
+
+consts:
+  defender_incident: "logs-m365_defender.incident-*"
+  index_forti: "logs-fortinet_fortigate.log-*"
+  index_cisco: "logs-cisco_ise.log-*"
+  index_endpoint: "logs-system.security-*"
+  index_serveur: "logs-windows.forwarded-*"
+  index_system: "logs-system.system-*"
+  index_entra: "logs-entityanalytics_entra_id.entity-*"
+  heure: "now-720h"
+  marge: "24h"
+  finmail: "@siem.loc"
+  fermer_si_resolu: false
+  volatile_auto: false          # true = si un kit conclut « critique », l'état du poste est lu par osquery (lecture seule, un seul poste)
+  recepteur_url: "http://10.0.0.112:8080"     # récepteur de preuves : copie locale verrouillée + copie SMB (WORM)
+
+settings:
+  timeout: 30m
+  concurrency:
+    key: "investigation-{{ event.alerts[0].m365_defender.incident.alert.incident_id | default: event.rule.name }}"
+    strategy: queue
+    max: 1
+
+
+triggers:
+  - type: alert
+
+steps:
+  - name: identifier_incident
+    type: elasticsearch.search
+    with:
+      index: "{{ consts.defender_incident }}"
+      size: 1
+      sort:
+        - _score: { order: desc }
+        - "@timestamp": { order: desc }
+      query:
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+          should:
+            - term: { m365_defender.incident.alert.incident_id: "{{ event.alerts[0].m365_defender.incident.alert.incident_id }}" }
+            - term: { m365_defender.incident.alert.id: "{{ event.alerts[0].m365_defender.incident.alert.id }}" }
+            - term: { m365_defender.incident.alert.title: "{{ event.rule.name }}" }
+          minimum_should_match: 1
+
+  - name: read_defender
+    type: elasticsearch.search
+    with:
+      index: "{{ consts.defender_incident }}"
+      size: 100
+      collapse:
+        field: "m365_defender.incident.alert.id"
+      sort:
+        - "@timestamp": { order: desc }
+      query:
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+            - term: { m365_defender.incident.alert.incident_id: "{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}" }
+
+
+  - name: verdict_socle
+    type: data.set
+    with:
+      verdict: >-
+        {% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign classement = incident.classification | default: 'unknown' %}{% assign severite = incident.severity | default: 'unknown' | downcase %}{% if classement == 'truePositive' %}reel{% elsif classement == 'falsePositive' %}faux_positif_probable{% elsif incident.status == 'resolved' and severite == 'low' %}faux_positif_probable{% else %}a_verifier{% endif %}
+      signal_classification: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.classification | default: 'unknown' }}"
+      signal_statut: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status | default: 'inconnu' }}"
+      signal_severite: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity | default: 'inconnue' }}"
+
+  - name: has_incident
+    type: if
+    on-failure:
+      continue: true
+    condition: "${{ steps.read_defender.output.hits.total.value > 0 }}"
+    else:
+      - name: log_pas_incident
+        type: console
+        with:
+          message: "Aucun incident Defender pour '{{ event.rule.name }}' depuis {{ consts.heure }} : pas de case."
+    steps:
+
+      - name: trouver_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      - name: nouveau_case
+        type: if
+        condition: "steps.trouver_case.output.total : 0"
+        steps:
+          - name: create_a_case
+            type: cases.createCase
+            with:
+              title: "MDE #{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+              description: |
+                **Analyse automatique en cours** depuis le {{ now | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}. Ce texte est remplacé par la conclusion à la fin.
+                S'il reste affiché plus de 15 minutes, l'analyse n'a pas abouti : [voir l'exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions).
+              owner: securitySolution
+              tags:
+                - Automatic
+                - "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+
+
+      - name: case_cible
+        type: data.set
+        with:
+          alerte_titre: "-"      
+          alerte_id: "-"
+          siem_fait: "non"       
+          echecs: ""             
+          obs_vus: "¦{% for observable in steps.trouver_case.output.cases[0].observables %}{{ observable.value }}¦{% endfor %}"
+          case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
+
+      - name: attacher_alerte
+        type: cases.addAlerts
+        on-failure:
+          continue: true
+        with:
+          case_id: "{{ variables.case_id }}"
+          alerts:
+            - alertId: "{{ event.alerts[0]._id }}"
+              index: "{{ event.alerts[0]._index }}"
+              rule:
+                id: "{{ event.rule.id }}"
+                name: "{{ event.rule.name }}"
+
+      - name: lire_kits
+        type: kibana.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: /api/workflows
+          query:
+            size: 100
+
+      - name: etat_kits
+        type: data.set
+        with:
+          kits_actifs: "${{ steps.lire_kits.output.results | where: 'enabled', true | map: 'id' }}"
+
+      - name: fenetre
+        type: data.set
+        with:
+          ip_poste: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign ip_2 = element.lastIpAddress | default: element.last_ip_address -%}{%- if resultat == '' and ip_2 != blank -%}{%- assign resultat = ip_2 -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          a_ip: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign ip_2 = element.lastIpAddress | default: element.last_ip_address -%}{%- if resultat == '' and ip_2 != blank -%}{%- assign resultat = ip_2 -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- if resultat != '' -%}oui{%- else -%}non{%- endif -%}
+          hote: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name -%}{%- if resultat == '' and machine != blank -%}{%- assign resultat = machine -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | downcase -}}
+          a_hote: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name -%}{%- if resultat == '' and machine != blank -%}{%- assign resultat = machine -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- if resultat != '' -%}oui{%- else -%}non{%- endif -%}
+          sam: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name -%}{%- if resultat == '' and compte != blank -%}{%- assign resultat = compte -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          upn: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign upn = element.user_account.user_principal_name -%}{%- if resultat == '' and upn != blank -%}{%- assign resultat = upn -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          machines: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name | downcase -%}{%- if machine != blank -%}{%- assign resultat = resultat | append: machine | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | split: '¦' | uniq | join: ', ' -}}
+          comptes: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name | downcase -%}{%- if compte != blank -%}{%- assign resultat = resultat | append: compte | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | split: '¦' | uniq | join: ', ' -}}
+          debut: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'first_activity_datetime' | compact | sort | first | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}"
+          debut_iso: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'first_activity_datetime' | compact | sort | first | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+          fin: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}"
+          fin_iso: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+
+     
+      - name: nommer_preuve
+        type: data.set
+        with:
+          ips: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% for element in doc._source.m365_defender.incident.alert.evidence %}{% assign ip_2 = element.lastIpAddress | default: element.last_ip_address %}{% if ip_2 != blank %}{% assign resultat = resultat | append: ip_2 | append: ',' %}{% endif %}{% endfor %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          domaines: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% for element in doc._source.m365_defender.incident.alert.evidence %}{% assign url = element.url | append: ' ' %}{% for adresse_web in element.urls %}{% assign url = url | append: adresse_web | append: ' ' %}{% endfor %}{% assign url = url | split: ' ' %}{% for adresse_web in url %}{% assign domaine = adresse_web | split: '://' | last | split: '/' | first | split: ':' | first | downcase %}{% if domaine contains '.' %}{% assign resultat = resultat | append: domaine | append: ',' %}{% endif %}{% endfor %}{% endfor %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          empreintes: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% if doc._source.file.hash.sha256 != blank %}{% assign resultat = resultat | append: doc._source.file.hash.sha256 | append: ',' %}{% endif %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          nom_preuve: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{{ 'MDE-' | append: incident.alert.incident_id | append: '_' | append: incident.display_name | replace: ' - ', '-' | replace: ' & ', '-' | replace: ' ', '-' | replace: \"'\", '-' | replace: '(', '' | replace: ')', '' | strip_newlines }}"
+
+      # Tous les postes, comptes et IP de l'incident (30 au plus) : chercher sur le premier seulement ferait manquer la propagation
+      - name: cibles
+        type: data.set
+        with:
+          # « nom court~,IP,IP, » (un poste peut changer d'adresse), séparés par ¦ ; « pc1 » et « pc1.siem.loc » sont la même machine
+          postes_ip: >-
+            {%- assign vus = '¦' -%}{%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name | default: element.deviceDnsName -%}{%- if machine != blank -%}{%- assign machine = machine | split: '.' | first | downcase | strip -%}{%- assign cle = '¦' | append: machine | append: '¦' -%}{%- unless vus contains cle -%}{%- assign vus = vus | append: machine | append: '¦' -%}{%- assign ips = ',' -%}{%- for doc_2 in steps.read_defender.output.hits.hits -%}{%- for element_2 in doc_2._source.m365_defender.incident.alert.evidence -%}{%- assign machine_2 = element_2.hostName | default: element_2.host_name | default: element_2.device_dns_name | default: element_2.deviceDnsName | split: '.' | first | downcase | strip -%}{%- if machine_2 == machine -%}{%- assign ip_2 = element_2.lastIpAddress | default: element_2.last_ip_address -%}{%- if ip_2 != blank -%}{%- assign ip_cle = ',' | append: ip_2 | append: ',' -%}{%- unless ips contains ip_cle -%}{%- assign ips = ips | append: ip_2 | append: ',' -%}{%- endunless -%}{%- endif -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- assign resultat = resultat | append: machine | append: '~' | append: ips | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          comptes_txt: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name | default: element.userAccount.accountName -%}{%- if compte != blank -%}{%- assign valeur_b = compte | downcase -%}{%- assign resultat = resultat | append: compte | append: '¦' | append: valeur_b | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          upns_txt: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign upn = element.user_account.user_principal_name | default: element.userAccount.userPrincipalName -%}{%- if upn != blank -%}{%- assign valeur_b = upn | downcase -%}{%- assign resultat = resultat | append: upn | append: '¦' | append: valeur_b | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+
+      - name: cibles_recherche
+        type: data.set
+        with:
+          # une seule expression pour tous les noms, courts ou complets, sans tenir compte des majuscules
+          postes_motif: >-
+            {%- assign resultat = '' -%}{%- assign liste = variables.postes_ip | split: '¦' -%}{%- for element_l in liste limit: 30 -%}{%- assign nombre = element_l | split: '~' | first | remove: '(' | remove: ')' | remove: '|' | remove: '*' | remove: '+' | remove: '?' | remove: '[' | remove: ']' | remove: '{' | remove: '}' | remove: '"' | remove: '#' | remove: '@' | remove: '&' | remove: '<' | remove: '>' | remove: '~' -%}{%- if nombre != blank -%}{%- if resultat != '' -%}{%- assign resultat = resultat | append: '|' -%}{%- endif -%}{%- assign resultat = resultat | append: nombre -%}{%- endif -%}{%- endfor -%}{%- if resultat == '' -%}aucun-poste-connu{%- else -%}({{- resultat -}})([.].*)?{%- endif -%}
+          postes_kuery: >-
+            {%- assign resultat = '' -%}{%- assign liste = variables.postes_ip | split: '¦' -%}{%- for element_l in liste limit: 30 -%}{%- assign nombre = element_l | split: '~' | first | remove: '"' | remove: '\\' -%}{%- if nombre != blank -%}{%- assign marque = nombre | upcase -%}{%- if resultat != '' -%}{%- assign resultat = resultat | append: ' or ' -%}{%- endif -%}{%- assign resultat = resultat | append: '"' | append: nombre | append: '" or "' | append: marque | append: '"' -%}{%- endif -%}{%- endfor -%}{%- if resultat == '' -%}"aucun-poste-connu"{%- else -%}{{- resultat -}}{%- endif -%}
+          comptes_liste: "${{ variables.comptes_txt | split: '¦' | compact | uniq }}"
+          upns_liste: "${{ variables.upns_txt | split: '¦' | compact | uniq }}"
+          ips_liste: "${{ variables.ips | split: ',' | compact | uniq }}"
+
+      - name: boucle_alertes
+        type: foreach
+        on-failure:
+          continue: true
+        # Un kit qui plante interrompt l'alerte en cours : on l'écrit dans le Case, puis on passe à la suivante
+        iteration-on-failure:
+          fallback:
+            - name: note_echec_alerte
+              type: cases.addComment
+              with:
+                case_id: "{{ variables.case_id }}"
+                comment: |
+                  ## Analyse incomplète : un kit a échoué
+                  - Alerte : {{ variables.alerte_titre }}
+                  - À faire : lire l'erreur dans l'exécution, puis relancer le kit à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ variables.alerte_id }}`
+                  - Exécution : {{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions
+            - name: memoriser_echec
+              type: data.set
+              with:
+                echecs: "{{ variables.echecs }}{{ variables.alerte_titre | replace: '¦', ' ' }}¦"
+          continue: true
+        foreach: "${{ steps.read_defender.output.hits.hits }}"
+        steps:
+          # Gardée en variables : le bloc d'échec ci-dessus est écrit hors des étapes de la boucle
+          - name: alerte_courante
+            type: data.set
+            with:
+              alerte_titre: "{{ foreach.item._source.m365_defender.incident.alert.title }}"
+              alerte_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+              # Observables : Kibana n'extrait seul que les champs standards (host.name, hash, url). On complète avec l'IP et le compte.
+              obs_hote: >-
+                {%- assign alerte_src = foreach.item._source.host.name | join: '¦' -%}{%- if alerte_src == blank -%}{%- for element in foreach.item._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name -%}{%- if machine != blank -%}{{- machine | downcase -}}{%- break -%}{%- endif -%}{%- endfor -%}{%- endif -%}
+              obs_ip: >-
+                {%- for element in foreach.item._source.m365_defender.incident.alert.evidence -%}{%- assign ip_3 = element.lastIpAddress | default: element.last_ip_address -%}{%- if ip_3 != blank -%}{{- ip_3 -}}{%- break -%}{%- endif -%}{%- endfor -%}
+              obs_mail: >-
+                {%- for element in foreach.item._source.m365_defender.incident.alert.evidence -%}{%- assign upn = element.user_account.user_principal_name -%}{%- if upn contains '@' -%}{{- upn | downcase -}}{%- break -%}{%- endif -%}{%- endfor -%}
+
+          - name: deja_commentee
+            type: cases.findCases
+            with:
+              owner: "securitySolution"
+              tags: "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
+              perPage: 1
+
+          # Tout ce qui suit ne tourne qu'UNE fois par alerte Defender
+          - name: calcul_deja_alerte
+            type: data.set
+            with:
+              deja_alerte: "{% if steps.deja_commentee.output.cases[0] %}oui{% else %}non{% endif %}"
+
+          - name: alerte_nouvelle
+            type: if
+            on-failure:
+              continue: true
+            condition: "variables.deja_alerte : non"
+            steps:
+
+              - name: marquer_nouvelle
+                type: data.set
+                with:
+                  nouvelle_alerte: oui
+
+              # Préserver AVANT d'enquêter : le récepteur exporte les événements bruts, un fichier par data stream.
+              # Les kits lancés ensuite n'ajoutent que ce qui n'est pas déjà dans le dossier.
+              - name: preserver_siem
+                type: http
+                if: "variables.siem_fait : non"
+                on-failure:
+                  retry:
+                    max-attempts: 3
+                    delay: 5s
+                  continue: true
+                with:
+                  url: "{{ consts.recepteur_url }}/preuve"
+                  method: POST
+                  headers:
+                    Content-Type: application/json
+                  body:
+                    case_id: "{{ variables.case_id }}"
+                    execution_id: "{{ execution.id }}"
+                    execute_par: "{{ execution.executedBy }}"
+                    workflow_id: "{{ workflow.id }}"
+                    workflow_nom: "{{ workflow.name }}"
+                    operation: identification
+                    nom_preuve: "{{ variables.nom_preuve }}"
+                    incident_defender: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+                    case_nom: "MDE #{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }} - {{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.display_name }}"
+                    periode:
+                      debut: "{{ variables.debut_iso }}"
+                      fin: "{{ variables.fin_iso }}"
+                    pivots:
+                      incidents: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+                      machines: "{{ variables.machines }}"
+                      comptes: "{{ variables.comptes }}"
+                      ips: "{{ variables.ips }}"
+                      domaines: "{{ variables.domaines }}"
+                      empreintes: "{{ variables.empreintes }}"
+
+              - name: noter_siem
+                type: data.set
+                if: "variables.siem_fait : non"
+                with:
+                  siem_fait: "oui"
+                  siem: "${{ steps.preserver_siem.output }}"
+
+              - name: Ajout_comentaire
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |
+                    {% assign alerte = foreach.item._source.m365_defender.incident.alert %}{% assign source = foreach.item._source %}## Alerte : {{ alerte.title }}
+                    Sévérité {{ alerte.severity | default: source.m365_defender.incident.severity }} - le {{ alerte.first_activity_datetime | default: source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}{% if alerte.incident_web_url.original != blank %} - [ouvrir dans Defender]({{ alerte.incident_web_url.original }}){% endif %}
+
+                    {% assign vus = '¦' %}{% capture lm %}{% for element in alerte.evidence %}{% assign machine = element.hostName | default: element.host_name | default: element.device_dns_name %}{% assign marque = '¦' | append: machine | append: '¦' %}{% if machine != blank %}{% unless vus contains marque %}{% assign vus = vus | append: machine | append: '¦' %}| {{ machine }} | {{ element.lastIpAddress | default: element.last_ip_address | default: '-' }} | {{ element.lastExternalIpAddress | default: element.last_external_ip_address | default: '-' }} | {{ element.os_platform | default: source.host.os.name | default: '-' }} {{ element.version | default: source.host.os.version }} | {{ element.dnsDomain | default: element.dns_domain | default: '-' }} | {{ element.rbac_group.name | default: '-' }} | {{ element.tags | join: ', ' | default: '-' }} | {{ element.health_status | default: '-' }} / {{ element.onboarding_status | default: '-' }} | {{ element.first_seen_datetime | date: '%d/%m/%Y', 'Europe/Brussels' | default: '-' }} | {{ element.mde_device_id | default: '-' }} |
+                    {% endunless %}{% endif %}{% endfor %}{% endcapture %}{% assign vus = '¦' %}{% capture lc %}{% for element in alerte.evidence %}{% assign compte = element.user_account.account_name %}{% assign marque = '¦' | append: compte | append: '¦' %}{% if compte != blank %}{% unless vus contains marque %}{% assign vus = vus | append: compte | append: '¦' %}| {{ compte }} | {{ element.user_account.display_name | default: element.display_name | default: '-' }} | {% assign valeur = '-' %}{% for element_2 in alerte.evidence %}{% if element_2.user_account.account_name == compte and element_2.user_account.user_principal_name != blank %}{% assign valeur = element_2.user_account.user_principal_name %}{% break %}{% endif %}{% endfor %}{{ valeur }} | {{ element.user_account.domain_name | default: '-' }} | {{ element.user_account.user_sid | default: '-' }} |
+                    {% endunless %}{% endif %}{% endfor %}{% endcapture %}### Machines
+                    {% if lm != blank %}| Machine | IP | IP externe | Système | Domaine | Groupe | Tags | Agent Defender | Vue depuis | ID Defender |
+                    |---|---|---|---|---|---|---|---|---|---|
+                    {{ lm | strip }}{% else %}Aucune machine dans l'alerte.{% endif %}
+
+                    ### Comptes
+                    {% if lc != blank %}| Compte | Nom | Mail | Domaine | SID |
+                    |---|---|---|---|---|
+                    {{ lc | strip }}{% else %}Aucun compte dans l'alerte.{% endif %}
+
+                    ### Autres éléments
+                    | Élément | Valeur |
+                    |---|---|
+                    | Alerte Defender | `{{ alerte.id }}` - statut {{ source.m365_defender.incident.status | default: '-' }} |
+                    {% assign adresses = '' %}{% for compte_vu in source.related.user %}{% if compte_vu contains '@' %}{% assign vu = false %}{% for element in alerte.evidence %}{% if element.user_account.user_principal_name == compte_vu %}{% assign vu = true %}{% endif %}{% endfor %}{% unless vu %}{% assign adresses = adresses | append: compte_vu | append: '¦' %}{% endunless %}{% endif %}{% endfor %}{% assign adresses = adresses | split: '¦' | uniq | join: ', ' %}{% if adresses != blank %}| Autres adresses citées | {{ adresses }} |
+                    {% endif %}{% if source.file.name %}| Fichier | `{{ source.file.path | default: source.file.name | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                    {% if source.file.hash.sha256 %}| SHA-256 | `{{ source.file.hash.sha256 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                    {% elsif source.file.hash.sha1 %}| SHA-1 | `{{ source.file.hash.sha1 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                    {% endif %}{% endif %}{% for element in alerte.evidence %}{% if element.process.command_line != blank %}| Processus | `{{ element.process.command_line | truncate: 400 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}`{% if element.parent_process.image_file.name != blank %} (lancé par {{ element.parent_process.image_file.name }}){% endif %} |
+                    {% endif %}{% endfor %}{% assign liste_u = '' %}{% for element in alerte.evidence %}{% if element.url != blank %}{% assign liste_u = liste_u | append: element.url | append: '¦' %}{% endif %}{% for adresse_web in element.urls %}{% assign liste_u = liste_u | append: adresse_web | append: '¦' %}{% endfor %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq %}{% for adresse_web in liste_u %}{% if adresse_web != blank %}| URL | `{{ adresse_web | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                    {% endif %}{% endfor %}{% assign liste_u = '' %}{% for element in alerte.evidence %}{% if element.p1_sender.domain_name != blank %}{% assign liste_u = liste_u | append: element.p1_sender.domain_name | append: '¦' %}{% endif %}{% for domaine_2 in element.p1_sender.domain_names %}{% assign liste_u = liste_u | append: domaine_2 | append: '¦' %}{% endfor %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq | join: ', ' %}{% if liste_u != blank %}| Domaine expéditeur | `{{ liste_u }}` |
+                    {% endif %}{% assign liste_u = source.source.ip | join: '¦' | append: '¦' %}{% for element in alerte.evidence %}{% if element.ip_address != blank %}{% assign liste_u = liste_u | append: element.ip_address | append: '¦' %}{% endif %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq %}{% for element_u in liste_u %}{% if element_u != blank %}| IP citée par l'alerte | {{ element_u }} |
+                    {% endif %}{% endfor %}{% if source.user_agent.original != blank %}| Navigateur | `{{ source.user_agent.original }}` |
+                    {% endif %}{% assign valeur = source.threat.technique.subtechnique.id | join: ', ' %}{% if valeur != blank %}| MITRE | {{ valeur }} ({{ source.threat.tactic.name | join: ', ' }}) |
+                    {% endif %}
+
+              - name: observables_presents
+                type: data.set
+                with:
+                  a_obs_hote: "{% assign marque = '¦' | append: variables.obs_hote | append: '¦' %}{% if variables.obs_hote == blank or variables.obs_vus contains marque %}non{% else %}oui{% endif %}"
+                  a_obs_ip: "{% assign marque = '¦' | append: variables.obs_ip | append: '¦' %}{% if variables.obs_ip == blank or variables.obs_vus contains marque %}non{% else %}oui{% endif %}"
+                  a_obs_mail: "{% assign marque = '¦' | append: variables.obs_mail | append: '¦' %}{% if variables.obs_mail == blank or variables.obs_vus contains marque %}non{% else %}oui{% endif %}"
+
+              - name: observables_retenus
+                type: data.set
+                with:
+                  obs_vus: "{{ variables.obs_vus }}{{ variables.obs_hote }}¦{{ variables.obs_ip }}¦{{ variables.obs_mail }}¦"
+
+              - name: observable_machine
+                type: cases.addObservables
+                if: "variables.a_obs_hote : oui"
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  observables:
+                    - typeKey: observable-type-hostname
+                      value: "{{ variables.obs_hote }}"
+                      description: "Machine de l'alerte"
+
+              - name: observable_ip
+                type: cases.addObservables
+                if: "variables.a_obs_ip : oui"
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  observables:
+                    - typeKey: observable-type-ipv4
+                      value: "{{ variables.obs_ip }}"
+                      description: "IP de la machine"
+
+              - name: observable_compte
+                type: cases.addObservables
+                if: "variables.a_obs_mail : oui"
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  observables:
+                    - typeKey: observable-type-email
+                      value: "{{ variables.obs_mail }}"
+                      description: "Compte concerné"
+
+              - name: tag_alerte
+                type: cases.addTags
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  tags:
+                    - "defender-alerte-{{ foreach.item._source.m365_defender.incident.alert.id }}"
+
+              ##compromission de compte
+              - name: tag_account_compromise
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1078* or T1110* or T1098* or T1528 or T1539 or T1557* or "T1550.001" or "T1550.004" or "T1556.006")
+                steps:
+                  - name: add_tag_account_compromise
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - account-compromise
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+                  - name: kit_account_compromise
+                    type: workflow.execute
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-compromission-compte"
+                    on-failure:
+                      continue: true
+                    with:
+                      workflow-id: kit-compromission-compte
+                      inputs:
+                        case_id: "{{ variables.case_id }}"
+                        alert_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+                  - name: kit_account_compromise_bilan
+                    type: data.set
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-compromission-compte"
+                    with:
+                      bilan_kits: "{{ variables.bilan_kits }}{{ steps.kit_account_compromise.output.niveau | strip | default: 'non renseigné' }}¦Compromission de compte¦{{ steps.kit_account_compromise.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_account_compromise.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_account_compromise.output.machine | strip }}§"
+                  - name: kit_account_compromise_inactif
+                    type: cases.addComment
+                    if: "not variables.verdict : faux_positif_probable and not variables.kits_actifs : kit-compromission-compte"
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |
+                        ## Kit non lancé : kit-compromission-compte est désactivé
+                        - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                        - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
+
+              ##malware (inclut persistance T1053/T1543/T1547 et C2 T1071/T1573 : Q2 et Q3 du kit)
+              - name: tag_malware
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1059* or T1105 or T1204 or "T1204.002" or "T1204.003" or "T1204.004" or T1218* or T1486 or T1053* or T1543* or T1547* or T1071* or T1573*)
+                steps:
+                  - name: add_tag_malware
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - malware
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+                  - name: kit_malware
+                    type: workflow.execute
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-malware-1"
+                    on-failure:
+                      continue: true
+                    with:
+                      workflow-id: kit-malware-1
+                      inputs:
+                        case_id: "{{ variables.case_id }}"
+                        alert_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+                  - name: kit_malware_bilan
+                    type: data.set
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-malware-1"
+                    with:
+                      bilan_kits: "{{ variables.bilan_kits }}{{ steps.kit_malware.output.niveau | strip | default: 'non renseigné' }}¦Malware¦{{ steps.kit_malware.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_malware.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_malware.output.machine | strip }}§"
+                  - name: kit_malware_inactif
+                    type: cases.addComment
+                    if: "not variables.verdict : faux_positif_probable and not variables.kits_actifs : kit-malware-1"
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |
+                        ## Kit non lancé : kit-malware-1 est désactivé
+                        - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                        - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
+
+              ##exfiltration
+              - name: tag_exfiltration
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1041 or T1020* or T1567*)
+                steps:
+                  - name: add_tag_exfiltration
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - exfiltration
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+                  - name: kit_exfiltration
+                    type: workflow.execute
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-exfiltration"
+                    on-failure:
+                      continue: true
+                    with:
+                      workflow-id: kit-exfiltration
+                      inputs:
+                        case_id: "{{ variables.case_id }}"
+                        alert_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+                  - name: kit_exfiltration_bilan
+                    type: data.set
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-exfiltration"
+                    with:
+                      bilan_kits: "{{ variables.bilan_kits }}{{ steps.kit_exfiltration.output.niveau | strip | default: 'non renseigné' }}¦Exfiltration¦{{ steps.kit_exfiltration.output.resume | strip }}§"
+                  - name: kit_exfiltration_inactif
+                    type: cases.addComment
+                    if: "not variables.verdict : faux_positif_probable and not variables.kits_actifs : kit-exfiltration"
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |
+                        ## Kit non lancé : kit-exfiltration est désactivé
+                        - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                        - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
+
+              ##command-and-control (T1071*, T1573*, T1090*, T1095, T1219, T1572)
+              - name: tag_command_and_control
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1071* or T1573* or T1090* or T1095 or T1219 or T1572)
+                steps:
+                  - name: add_tag_command_and_control
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - command-and-control
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+
+              ##exploitation de vulnérabilité
+              - name: tag_vulnerability_exploitation
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1190 or T1210 or T1068)
+                steps:
+                  - name: add_tag_vulnerability_exploitation
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - vulnerability-exploitation
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+                  - name: kit_vulnerability_exploitation
+                    type: workflow.execute
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-exploitation-vuln"
+                    on-failure:
+                      continue: true
+                    with:
+                      workflow-id: kit-exploitation-vuln
+                      inputs:
+                        case_id: "{{ variables.case_id }}"
+                        alert_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+                  - name: kit_vulnerability_exploitation_bilan
+                    type: data.set
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-exploitation-vuln"
+                    with:
+                      bilan_kits: "{{ variables.bilan_kits }}{{ steps.kit_vulnerability_exploitation.output.niveau | strip | default: 'non renseigné' }}¦Exploitation de vulnérabilité¦{{ steps.kit_vulnerability_exploitation.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_vulnerability_exploitation.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_vulnerability_exploitation.output.machine | strip }}§"
+                  - name: kit_vulnerability_exploitation_inactif
+                    type: cases.addComment
+                    if: "not variables.verdict : faux_positif_probable and not variables.kits_actifs : kit-exploitation-vuln"
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |
+                        ## Kit non lancé : kit-exploitation-vuln est désactivé
+                        - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                        - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
+
+              ##phishing
+              - name: tag_phishing
+                type: if
+                on-failure:
+                  continue: true
+                condition: >
+                  foreach.item._source.threat.technique.subtechnique.id : (T1566* or T1598* or "T1204.001")
+                steps:
+                  - name: add_tag_phishing
+                    type: cases.addTags
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      tags:
+                        - phishing
+                        - "mitre-{{ foreach.item._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' | first }}"
+                  - name: kit_phishing
+                    type: workflow.execute
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-phishing"
+                    on-failure:
+                      continue: true
+                    with:
+                      workflow-id: kit-phishing
+                      inputs:
+                        case_id: "{{ variables.case_id }}"
+                        alert_id: "{{ foreach.item._source.m365_defender.incident.alert.id }}"
+                  - name: kit_phishing_bilan
+                    type: data.set
+                    if: "not variables.verdict : faux_positif_probable and variables.kits_actifs : kit-phishing"
+                    with:
+                      bilan_kits: "{{ variables.bilan_kits }}{{ steps.kit_phishing.output.niveau | strip | default: 'non renseigné' }}¦Phishing¦{{ steps.kit_phishing.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_phishing.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_phishing.output.machine | strip }}§"
+                  - name: kit_phishing_inactif
+                    type: cases.addComment
+                    if: "not variables.verdict : faux_positif_probable and not variables.kits_actifs : kit-phishing"
+                    on-failure:
+                      continue: true
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |
+                        ## Kit non lancé : kit-phishing est désactivé
+                        - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                        - À faire : activer le kit, puis le lancer à la main avec `case_id` = `{{ variables.case_id }}` et `alert_id` = `{{ foreach.item._source.m365_defender.incident.alert.id }}`
+
+              - name: note_sans_kit
+                type: cases.addComment
+                if: "not foreach.item._source.threat.technique.subtechnique.id : (T1078* or T1110* or T1528 or T1539 or T1557* or T1556* or T1098* or T1059* or T1105 or T1204* or T1218* or T1486 or T1053* or T1543* or T1547* or T1071* or T1573* or T1041 or T1020* or T1567* or T1190 or T1210 or T1068 or T1566* or T1598*)"
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |
+                    ## Aucun kit pour cette alerte : analyse manuelle
+                    - Alerte : {{ foreach.item._source.m365_defender.incident.alert.title }}
+                    - Technique(s) MITRE : {{ foreach.item._source.threat.technique.subtechnique.id | join: ", " | default: "non renseignée" }}
+
+      - name: relire_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      # -----------------------------------------------------------------
+      # Traces volatiles : que se passe-t-il sur le poste MAINTENANT ? Elles disparaissent vite, d'où le lancement sans attendre.
+      # Conditions : interrupteur volatile_auto, kit « critique », poste connu, agent en ligne, une seule fois par poste et par Case.
+      # Lecture seule : copier un fichier ou lancer collecte--poste demande toujours l'accord d'un analyste.
+      # -----------------------------------------------------------------
+      - name: volatile_cible
+        type: data.set
+        with:
+          vol_poste: "{% assign valeur = '' %}{% assign liste = variables.bilan_kits | split: '§' %}{% for element_l_2 in liste %}{% assign candidat = element_l_2 | split: '¦' %}{% if valeur == '' and candidat[0] == 'critique' and candidat[4] != blank %}{% assign valeur = candidat[4] | downcase | split: '.' | first %}{% endif %}{% endfor %}{{ valeur }}"
+
+      - name: volatile_condition
+        type: data.set
+        with:
+          vol_demande: "{% assign marque = 'kf-volatile-' | append: variables.vol_poste %}{% if consts.volatile_auto and variables.nouvelle_alerte == 'oui' and variables.vol_poste != blank and variables.verdict != 'faux_positif_probable' %}{% if steps.relire_case.output.cases[0].tags contains marque %}non{% else %}oui{% endif %}{% else %}non{% endif %}"
+
+      - name: volatile_agent
+        type: kibana.request
+        if: "variables.vol_demande : oui and variables.kits_actifs : test-collecte-legere"
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: /api/fleet/agents
+          query:
+            perPage: 5
+            kuery: 'local_metadata.host.hostname : "{{ variables.vol_poste }}"'
+
+      - name: volatile_pret
+        type: data.set
+        with:
+          vol_pret: "{% assign ok = 'non' %}{% for agent in steps.volatile_agent.output.items %}{% if agent.status == 'online' %}{% assign ok = 'oui' %}{% endif %}{% endfor %}{{ ok }}"
+
+      - name: volatile_tag
+        type: cases.addTags
+        if: "variables.vol_pret : oui"
+        on-failure:
+          continue: true
+        with:
+          case_id: "{{ variables.case_id }}"
+          tags: ["kf-volatile-{{ variables.vol_poste }}"]
+
+      - name: volatile_lecture
+        type: workflow.execute
+        if: "variables.vol_pret : oui"
+        on-failure:
+          fallback:
+            - name: volatile_echec
+              type: cases.addComment
+              with:
+                case_id: "{{ variables.case_id }}"
+                comment: |
+                  ## Lecture automatique de `{{ variables.vol_poste }}` non aboutie
+                  Les traces volatiles n'ont pas été relevées. À faire vite : lancer `collecte--legere` à la main sur ce poste.
+          continue: true
+        with:
+          workflow-id: test-collecte-legere
+          inputs:
+            case_id: "{{ variables.case_id }}"
+            hote: "{{ variables.vol_poste }}"
+            motif: "Gravité critique : relever les programmes, connexions et sessions avant leur disparition"
+            automatique: "oui"
+
+      - name: calcul_synchro
+        type: data.set
+        with:
+          synchro: "{% assign source = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign phrase = source.severity | downcase %}{% if phrase == 'high' %}{% assign cible = 'high' %}{% elsif phrase == 'medium' %}{% assign cible = 'medium' %}{% else %}{% assign cible = 'low' %}{% endif %}{% assign case_lu = steps.relire_case.output.cases[0] %}{% assign a_faire = false %}{% if cible != case_lu.severity %}{% assign a_faire = true %}{% endif %}{% assign titre = 'MDE #' | append: source.alert.incident_id | append: ' - ' | append: source.display_name %}{% if case_lu.title != titre %}{% assign a_faire = true %}{% endif %}{% if source.status == 'resolved' %}{% unless case_lu.tags contains 'defender-resolved' %}{% assign a_faire = true %}{% endunless %}{% endif %}{% if a_faire %}oui{% else %}non{% endif %}"
+          synchro_titre: "{% assign source = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign case_lu = steps.relire_case.output.cases[0] %}{% assign titre = 'MDE #' | append: source.alert.incident_id | append: ' - ' | append: source.display_name %}{% if case_lu.title != titre %}oui{% else %}non{% endif %}"
+
+      - name: synchro_necessaire
+        type: if
+        condition: "variables.synchro : oui"
+        steps:
+          - name: synchro_titre
+            type: cases.setTitle
+            if: "variables.synchro_titre : oui"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              title: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}MDE #{{ incident.alert.incident_id }} - {{ incident.display_name }}"
+
+          - name: synchro_sev_high
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high and not steps.relire_case.output.cases[0].severity : high"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: high
+
+          - name: synchro_sev_medium
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium and not steps.relire_case.output.cases[0].severity : medium"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: medium
+
+          - name: synchro_sev_low
+            type: cases.setSeverity
+            if: "not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high and not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium and not steps.relire_case.output.cases[0].severity : low"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: low
+
+          - name: fermer_case
+            type: cases.closeCase
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved and consts.fermer_si_resolu : true"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+
+          - name: tag_resolu
+            type: cases.addTags
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              tags: ["defender-resolved"]
+
+          - name: note_synchro
+            type: cases.addComment
+            if: "not steps.trouver_case.output.total : 0 or steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              comment: |
+                {% assign incident_2 = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident -%}
+                ## Case aligné sur Defender
+                - Sévérité : {{ incident_2.severity }}
+                - Statut Defender : {{ incident_2.status }}{% if incident_2.status == 'resolved' %} - {% if consts.fermer_si_resolu %}Case fermé automatiquement{% else %}tag `defender-resolved` ajouté, fermeture à décider par l'analyste{% endif %}{% endif %}
+                {% if incident_2.classification and incident_2.classification != 'unknown' %}- Classification : {{ incident_2.classification }} ({{ incident_2.determination | default: '-' }})
+                {% endif %}
+                _[Exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+      - name: enrichissement
+        type: if
+        condition: "steps.trouver_case.output.total : 0 or variables.nouvelle_alerte : oui"
+        steps:
+
+          - name: agents_elastic
+            type: kibana.request
+            if: "variables.a_hote : oui"
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: /api/fleet/agents
+              query:
+                perPage: 100
+                kuery: 'local_metadata.host.hostname : ({{ variables.postes_kuery }})'
+
+          - name: collect_identity_entra
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_entra }}"
+              size: 20
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  should:
+                    - terms: { user.email: "${{ variables.upns_liste }}" }
+                    - terms: { user.name: "${{ variables.comptes_liste }}" }
+                  minimum_should_match: 1
+
+          - name: collect_logons
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4624", "4625", "4648", "4740", "4768", "4769", "4771"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                aggs:
+                  par_code: { terms: { field: event.code, size: 10 } }
+                  par_machine: { terms: { field: host.name, size: 60 }, aggs: { echecs: { filter: { terms: { event.code: ["4625", "4771"] } } } } }
+                  par_compte: { terms: { field: user.name, size: 10 } }
+                  par_ip_source: { terms: { field: source.ip, size: 10 } }
+
+          - name: collect_privileges
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4672", "4728", "4732", "4756"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - terms: { user.name: "${{ variables.comptes_liste }}" }
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                post_filter:
+                  terms: { event.code: ["4728", "4732", "4756"] }
+                aggs:
+                  par_machine: { terms: { field: host.name, size: 60 } }
+                  par_code: { terms: { field: event.code, size: 10 } }
+
+          - name: collect_antiforensic
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_system }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["1100", "1102", "4719", "104"] }
+                    should:
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                post_filter:
+                  terms: { event.code: ["1102", "104"] }
+                aggs:
+                  par_machine: { terms: { field: host.name, size: 60 }, aggs: { effaces: { filter: { terms: { event.code: ["1102", "104"] } } } } }
+                  par_code:
+                    terms: { field: event.code, size: 10 }
+                    aggs:
+                      par_compte: { terms: { field: user.name, size: 5, missing: "-" } }
+                      derniere: { max: { field: "@timestamp" } }
+
+          - name: collect_forti_flux
+            type: elasticsearch.request
+            if: "variables.a_ip : oui"
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { source.ip: "${{ variables.ips_liste }}" }
+                aggs:
+                  par_ip: { terms: { field: source.ip, size: 60 } }
+                  top_destinations: { terms: { field: destination.ip, size: 10 } }
+                  # après l'alerte, destinations vues 5 fois au plus : l'inhabituel, pas le trafic courant
+                  apres:
+                    filter: { range: { "@timestamp": { gte: "{{ variables.debut_iso }}" } } }
+                    aggs:
+                      rares:
+                        rare_terms: { field: destination.ip, max_doc_count: 5 }
+                        aggs:
+                          ports: { terms: { field: destination.port, size: 5 } }
+                          pays: { terms: { field: destination.geo.country_iso_code, size: 1 } }
+                          actions: { terms: { field: event.action, size: 3 } }
+                          premier: { min: { field: "@timestamp" } }
+                  top_pays: { terms: { field: destination.geo.country_iso_code, size: 10 } }
+                  top_ports: { terms: { field: destination.port, size: 10 } }
+
+          - name: collect_forti_vpn
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { fortinet.firewall.action: ["tunnel-up", "tunnel-down"] }
+                    should:
+                      - terms: { fortinet.firewall.xauthuser: "${{ variables.comptes_liste }}" }
+                      - terms: { source.user.name: "${{ variables.comptes_liste }}" }
+                    minimum_should_match: 1
+                aggs:
+                  ip_distantes: { terms: { field: source.ip, size: 10 } }
+                  pays: { terms: { field: source.geo.country_iso_code, size: 10 } }
+
+          - name: collect_cisco_ise
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_cisco }}"
+              size: 10
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  filter:
+                    - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                  should:
+                    - terms: { user.name: "${{ variables.comptes_liste }}" }
+                    - regexp: { host.hostname: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                  minimum_should_match: 1
+
+          # Kibana refuse l'ajout d'un tag déjà présent (2e alerte du même incident)
+          - name: verdict_deja_pose
+            type: data.set
+            with:
+              verdict_pose: "{% assign valeur = 'verdict-' | append: variables.verdict %}{% if steps.relire_case.output.cases[0].tags contains valeur %}oui{% else %}non{% endif %}"
+
+          - name: tag_verdict
+            type: cases.addTags
+            if: "variables.verdict_pose : non"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              tags:
+                - "verdict-{{ variables.verdict }}"
+
+          # -----------------------------------------------------------------
+          # Conclusion : calculée UNE fois, écrite dans la description du Case (tout en haut) à la première analyse.
+          # Ensuite la description n'est plus touchée : une nouvelle alerte ajoute un commentaire « Mise à jour ».
+          # -----------------------------------------------------------------
+          - name: conclure
+            type: data.set
+            with:
+              # « en cours » dans la description = aucune conclusion n'a encore été écrite (y compris après une exécution interrompue)
+              premiere_analyse: "{% assign sortie_relire_case = steps.relire_case.output.cases[0].description %}{% if steps.trouver_case.output.total == 0 or sortie_relire_case contains 'Analyse automatique en cours' %}oui{% else %}non{% endif %}"
+              conclusion: |-
+                {% assign source = steps.read_defender.output.hits.hits[0]._source %}{% assign preuves = source.m365_defender.incident.alert.evidence %}{% assign hote = variables.hote %}{% assign ip = variables.ip_poste %}{% assign gravite = 'aucune trace supplémentaire dans les journaux (lire les « non concluant »)' %}{% if variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' or variables.echecs != blank %}{% assign gravite = 'INCONNUE, analyse incomplète' %}{% endif %}{% if variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign gravite = 'SUSPECTE' %}{% endif %}{% if variables.bilan_kits contains 'critique¦' %}{% assign gravite = 'CRITIQUE' %}{% endif %}{% if variables.bilan_kits == blank %}{% unless steps.collect_antiforensic.output.hits.hits[0] %}{% if variables.verdict == 'faux_positif_probable' %}{% assign gravite = 'NON ÉVALUÉE, scénarios non lancés' %}{% else %}{% assign gravite = 'NON ÉVALUÉE, aucun scénario n'a abouti' %}{% endif %}{% endunless %}{% endif %}| Gravité estimée par le kit | Sévérité Defender | Classement Defender | Alertes |
+                |---|---|---|---|
+                | **{{ gravite }}**{% if variables.premiere_analyse == 'non' %} (nouvelle alerte){% endif %} | {{ variables.signal_severite }} | {% case variables.verdict %}{% when 'reel' %}confirmé{% when 'faux_positif_probable' %}faux positif probable ({{ variables.signal_classification }}, {{ variables.signal_statut }}){% else %}pas encore classé{% endcase %} | {{ steps.read_defender.output.hits.hits | size }} |
+
+                ### À retenir
+                | Scénario | Niveau | Constat |
+                |---|---|---|
+                {% assign dits = '§' %}{% assign lignes = variables.bilan_kits | split: '§' | uniq %}{% for ligne_txt in lignes %}{% assign candidat = ligne_txt | split: '¦' %}{% assign fait = candidat[2] | split: '` : ' | last %}{% if candidat[1] != blank %}{% unless dits contains fait %}{% assign dits = dits | append: candidat[1] | append: candidat[2] | append: '§' %}| **{{ candidat[1] }}** | {% if candidat[0] == 'contenu' %}aucune trace{% elsif candidat[0] == 'incomplet' or candidat[0] == 'non renseigné' %}**analyse incomplète**{% elsif candidat[0] == 'critique' %}**critique**{% else %}{{ candidat[0] }}{% endif %} | {{ candidat[2] | strip_newlines | replace: '|', '│' }} |
+                {% endunless %}{% endif %}{% endfor %}{% for doc_2 in steps.collect_antiforensic.output.hits.hits %}| **Traces effacées** | **critique** | journal {% if doc_2._source.event.code == '1102' %}Sécurité{% else %}système{% endif %} effacé le {{ doc_2._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }} sur {{ doc_2._source.host.name }} par `{{ doc_2._source.user.name | default: '-' }}` |
+                {% endfor %}{% assign elements = variables.echecs | split: '¦' | uniq %}{% for element_ec in elements %}{% if element_ec != blank %}| **Échec** | **analyse incomplète** | un scénario a échoué pour « {{ element_ec }} », à relancer (détail dans les commentaires) |
+                {% endif %}{% endfor %}{% if variables.bilan_kits == blank and variables.echecs == blank %}{% if variables.verdict == 'faux_positif_probable' %}| Aucun | non évalué | scénarios **volontairement non lancés** : Defender indique un faux positif ou un incident sans suite. À confirmer par un analyste. |
+                {% else %}| Aucun | non évalué | **analyse manuelle nécessaire**. |
+                {% endif %}{% endif %}
+                {% assign decisions = '' %}{% assign cible = '' %}{% for ligne_txt in lignes %}{% assign candidat = ligne_txt | split: '¦' %}{% assign decisions = decisions | append: candidat[3] %}{% if cible == '' and candidat[0] == 'critique' and candidat[4] != blank %}{% assign cible = candidat[4] | downcase %}{% endif %}{% endfor %}{% if cible == '' %}{% assign cible = hote %}{% endif %}{% assign decisions = decisions | split: '~~' | uniq %}{% if decisions[0] != blank and variables.verdict != 'faux_positif_probable' %}### À décider maintenant
+                {% for element_dec in decisions %}{% if element_dec != blank %}- {{ element_dec }}
+                {% endif %}{% endfor %}
+                Machine ou compte utilisé pour les soins : **prévenir le service avant de couper**.
+
+                {% endif %}### Périmètre
+                | Élément | Détail |
+                |---|---|
+                | Machines | {% if hote != blank %}{{ variables.machines }}{% else %}aucune dans les alertes{% endif %}{% if variables.machines contains ',' %} (recherches faites sur toutes){% elsif ip != blank %} (recherches faites sur `{{ hote }}`, {{ ip }}){% endif %} |
+                | Comptes | {% if variables.comptes != blank %}{{ variables.comptes }}{% else %}aucun dans les alertes{% endif %} |
+                | Activité vue par Defender | du {{ variables.debut }} au {{ variables.fin }} (heure de Bruxelles) |
+                | Collecte sur le poste | {% if variables.vol_pret == 'oui' %}État de `{{ variables.vol_poste }}` lu automatiquement (lecture seule, voir le rapport). {% endif %}{% if variables.verdict == 'faux_positif_probable' %}Faux positif probable : aucune collecte sans validation de l'analyste.{% elsif variables.bilan_kits contains 'critique¦' or variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign cible_courte = cible | split: '.' | first | downcase %}{% assign agent_vu = '' %}{% assign statut_agent = '' %}{% for agent in steps.agents_elastic.output.items %}{% assign nom_court = agent.local_metadata.host.hostname | split: '.' | first | downcase %}{% if nom_court == cible_courte and statut_agent != 'online' %}{% assign agent_vu = cible %}{% assign statut_agent = agent.status %}{% endif %}{% endfor %}{% assign demandes = '' %}{% for agent in steps.relire_case.output.cases[0].tags %}{% if agent contains 'kf-collecte-' %}{% assign nom_court = agent | remove: 'kf-collecte-' %}{% unless nom_court contains '-fichier' %}{% if demandes != '' %}{% assign demandes = demandes | append: ', ' %}{% endif %}{% assign scenario = nom_court | split: '-' | first %}{% assign connus = '¦malware¦phishing¦compte¦exfiltration¦vulnerabilite¦' %}{% assign scenario_cle = '¦' | append: scenario | append: '¦' %}{% if connus contains scenario_cle %}{% assign prefixe = scenario | append: '-' %}{% assign nom_court = nom_court | remove_first: prefixe %}{% assign demandes = demandes | append: '`' | append: nom_court | append: '` (' | append: scenario | append: ')' | replace: '(vulnerabilite)', '(vulnérabilité)' %}{% else %}{% assign demandes = demandes | append: '`' | append: nom_court | append: '`' %}{% endif %}{% endunless %}{% endif %}{% endfor %}{% if demandes != '' %}Demandée sur {{ demandes }} : **accord attendu ou déjà donné**, voir les commentaires « Collecte ».{% elsif cible == blank %}Aucune machine dans l'alerte : identifier le poste avant toute collecte.{% elsif agent_vu == cible %}Possible sur `{{ cible }}` (agent Elastic {% if statut_agent == 'online' %}en ligne{% else %}**{{ statut_agent }}**{% endif %}) : d'abord `collecte--legere` (état du poste et fichier suspect), puis `collecte--poste` (collecte complète) seulement si cela ne suffit pas.{% elsif steps.agents_elastic.error or cible != hote %}À faire sur `{{ cible }}` : vérifier d'abord qu'un agent Elastic y est en ligne (non vérifié ici).{% else %}Aucun agent Elastic trouvé pour `{{ cible }}` : collecte à faire par Defender ou à la main.{% endif %} Rien n'est lancé sans l'accord de l'analyste.{% elsif variables.bilan_kits == blank or variables.echecs != blank or variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' %}À décider après l'analyse manuelle : l'analyse automatique est incomplète.{% else %}Aucune collecte proposée : les recherches ont abouti et n'ont rien trouvé d'anormal.{% endif %} |
+
+                _Conclusion automatique du {{ now | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}, à valider par un analyste. [Incident Defender]({{ source.m365_defender.incident.alert.incident_web_url.original }}) - [exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+          - name: ecrire_conclusion
+            type: cases.updateCase
+            if: "variables.premiere_analyse : oui"
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 2s
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              updates:
+                description: "{{ variables.conclusion }}"
+
+          - name: conclusion_a_commenter
+            type: data.set
+            with:
+              a_commenter: "{% if variables.premiere_analyse == 'non' or steps.ecrire_conclusion.error %}oui{% else %}non{% endif %}"
+
+          - name: synthese_enrichissement
+            type: cases.addComment
+            if: "variables.a_commenter : oui"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% if variables.premiere_analyse == 'non' %}## Mise à jour : nouvelle alerte dans cet incident
+                _La conclusion du haut du Case n'est pas réécrite : lire les deux._
+                {% else %}## Conclusion
+                {% endif %}
+                {{ variables.conclusion }}
+
+          # -----------------------------------------------------------------
+          # Synthèse complète : ce que dit Defender, puis les chiffres de chaque source interrogée.
+          # La description donne la conclusion courte ; ce commentaire garde le détail qui permet de la vérifier.
+          # -----------------------------------------------------------------
+          - name: synthese_defender
+            type: cases.addComment
+            on-failure:
+              fallback:
+                - name: synthese_defender_secours
+                  type: cases.addComment
+                  with:
+                    case_id: "{{ variables.case_id }}"
+                    comment: |
+                      ## Synthèse Defender refusée par Kibana (sans doute trop longue)
+                      _[Résultats complets]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% assign incident_2 = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign total_af = 0 %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_code.buckets %}{% assign total_af = total_af | plus: groupe.doc_count %}{% endfor %}{% assign total_pr = 0 %}{% for groupe in steps.collect_privileges.output.aggregations.par_code.buckets %}{% assign total_pr = total_pr | plus: groupe.doc_count %}{% endfor %}## Synthèse Defender et enrichissement
+                **Verdict Defender : {% case variables.verdict %}{% when 'reel' %}réel{% when 'faux_positif_probable' %}faux positif probable{% else %}à vérifier{% endcase %}** - sévérité `{{ variables.signal_severite }}`, statut `{{ variables.signal_statut }}`, classement `{{ variables.signal_classification }}`
+
+                | Alerte | Sévérité | Menace | Action | MITRE |
+                |---|---|---|---|---|
+                {% for doc in steps.read_defender.output.hits.hits %}{% assign alerte = doc._source.m365_defender.incident.alert %}| {{ alerte.title | replace: '|', '/' | strip_newlines }} | {{ alerte.severity | default: '-' }} | {{ alerte.threat_display_name | default: '-' | replace: '|', '/' | strip_newlines }} | {{ doc._source.event.action | join: ', ' | default: '-' }} | {{ doc._source.threat.technique.subtechnique.id | default: doc._source.threat.technique.id | join: ', ' | default: '-' }} |
+                {% endfor %}
+                {% if variables.hote == blank %}**Aucune machine dans l'alerte** : recherches par le compte seulement, un « 0 » ne prouve rien.
+
+                {% elsif variables.machines contains ',' %}**Plusieurs machines dans l'incident** : chiffres cumulés, détail par machine plus bas.
+
+                {% endif %}| Source | Résultats | L'essentiel |
+                |---|---|---|
+                | Connexions | {% if steps.collect_logons.error %}**erreur**{% else %}{{ steps.collect_logons.output.hits.total.value | default: 0 }}{% endif %} | {% for groupe in steps.collect_logons.output.aggregations.par_code.buckets %}{% unless forloop.first %}, {% endunless %}{{ groupe.doc_count }} {% case groupe.key %}{% when '4624' %}réussie(s){% when '4625' %}échec(s){% when '4648' %}avec les identifiants d'un autre compte{% when '4740' %}**verrouillage(s)**{% when '4771' %}échec(s) Kerberos{% when '4768' %}ticket(s) Kerberos{% when '4769' %}ticket(s) de service{% else %}{{ groupe.key }}{% endcase %}{% else %}-{% endfor %}{% if steps.collect_logons.output.aggregations.par_compte.buckets[0] %} ; comptes : {% for groupe in steps.collect_logons.output.aggregations.par_compte.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% endif %}{% if steps.collect_logons.output.aggregations.par_ip_source.buckets[0] %} ; depuis : {% for groupe in steps.collect_logons.output.aggregations.par_ip_source.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% endif %} |
+                | Privilèges et groupes | {% if steps.collect_privileges.error %}**erreur**{% else %}{{ total_pr }}{% endif %} | {% for groupe in steps.collect_privileges.output.aggregations.par_code.buckets %}{% unless forloop.first %}, {% endunless %}{{ groupe.doc_count }} {% case groupe.key %}{% when '4672' %}session(s) avec privilèges{% else %}ajout(s) à un groupe{% endcase %}{% else %}-{% endfor %}{% for doc in steps.collect_privileges.output.hits.hits limit: 3 %}{% if forloop.first %} ; {% else %}, {% endif %}`{{ doc._source.group.name | default: doc._source.winlog.event_data.TargetUserName | default: '-' }}` par {{ doc._source.user.name | default: '-' }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}){% endfor %} |
+                | Traces et audit | {% if steps.collect_antiforensic.error %}**erreur**{% else %}{{ total_af }}{% endif %} | {% for doc in steps.collect_antiforensic.output.hits.hits %}**journal effacé** sur {{ doc._source.host.name | split: '.' | first | default: '-' }} par {{ doc._source.user.name | default: '-' }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}) ; {% endfor %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_code.buckets %}{% if groupe.key == '4719' %}audit modifié {{ groupe.doc_count }} fois par {% for groupe in groupe.par_compte.buckets limit: 3 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %} ; {% elsif groupe.key == '1100' %}journalisation arrêtée {{ groupe.doc_count }} fois (normal au redémarrage){% endif %}{% else %}-{% endfor %} |
+                | Réseau (FortiGate) | {% if variables.a_ip == 'non' %}non recherché (pas d'IP){% else %}{% if steps.collect_forti_flux.error %}**erreur**{% else %}{{ steps.collect_forti_flux.output.hits.total.value | default: 0 }}{% endif %}{% endif %} | {% if steps.collect_forti_flux.output.aggregations.top_destinations.buckets[0] %}vers : {% for groupe in steps.collect_forti_flux.output.aggregations.top_destinations.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% if steps.collect_forti_flux.output.aggregations.top_pays.buckets[0] %} ; pays : {% for groupe in steps.collect_forti_flux.output.aggregations.top_pays.buckets limit: 10 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% endif %} ; ports : {% for groupe in steps.collect_forti_flux.output.aggregations.top_ports.buckets limit: 10 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% if steps.collect_forti_flux.output.aggregations.apres.rares.buckets[0] %} ; **peu contactées après l'alerte** : {% for groupe in steps.collect_forti_flux.output.aggregations.apres.rares.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% if groupe.pays.buckets[0] %} ({{ groupe.pays.buckets[0].key }}){% endif %}{% endfor %}{% assign nb_rares = steps.collect_forti_flux.output.aggregations.apres.rares.buckets | size %}{% if nb_rares > 5 %} et {{ nb_rares | minus: 5 }} autre(s){% endif %}{% endif %}{% else %}-{% endif %} |
+                | VPN | {% if steps.collect_forti_vpn.error %}**erreur**{% else %}{{ steps.collect_forti_vpn.output.hits.total.value | default: 0 }}{% endif %} | {% if steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets[0] %}depuis {% for groupe in steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %} ; pays : {% for groupe in steps.collect_forti_vpn.output.aggregations.pays.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% else %}-{% endif %} |
+                | Cisco ISE | {% if steps.collect_cisco_ise.error %}**erreur**{% else %}{{ steps.collect_cisco_ise.output.hits.total.value | default: 0 }}{% endif %} | {% for doc in steps.collect_cisco_ise.output.hits.hits limit: 3 %}{% unless forloop.first %}, {% endunless %}{{ doc._source.user.name }} sur {{ doc._source.host.hostname }} : {{ doc._source.event.outcome }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}){% else %}-{% endfor %} |
+                | Entra ID | {% if steps.collect_identity_entra.error %}**erreur**{% else %}{{ steps.collect_identity_entra.output.hits.total.value | default: 0 }}{% endif %} | {% assign vu = '¦' %}{% assign nombre = 0 %}{% for doc in steps.collect_identity_entra.output.hits.hits %}{% assign utilisateur = doc._source.user %}{% assign candidat = utilisateur.name | default: utilisateur.email | append: '¦' %}{% assign donnee = '¦' | append: candidat %}{% unless vu contains donnee %}{% assign vu = vu | append: candidat %}{% if nombre > 0 %} ; {% endif %}{% assign nombre = nombre | plus: 1 %}{{ utilisateur.full_name | default: utilisateur.name | default: '-' }}, compte actif : {{ utilisateur.enabled | default: '-' }}{% endunless %}{% endfor %}{% if nombre == 0 %}-{% endif %} |
+                | Agent Elastic | {% if variables.hote == blank %}non recherché{% else %}{% if steps.agents_elastic.error %}**erreur**{% else %}{{ steps.agents_elastic.output.items | size | default: 0 }}{% endif %}{% endif %} | {% for agent_2 in steps.agents_elastic.output.items %}{{ agent_2.local_metadata.host.hostname }} : {{ agent_2.status }} {% else %}-{% endfor %} |
+
+                {% if variables.machines contains ',' %}### Par machine
+                | Machine | IP | Connexions | Échecs | Privilèges et groupes | Journaux effacés | Réseau | Agent Elastic |
+                |---|---|---|---|---|---|---|---|
+                {% assign liste = variables.postes_ip | split: '¦' %}{% for element_l in liste limit: 30 %}{% assign marque = element_l | split: '~' | first %}{% assign indice = element_l | split: '~' | slice: 1, 1 | first %}{% if marque != blank %}| {{ marque }} | {% assign ip_liste = indice | split: ',' %}{% if indice == ',' or indice == blank %}-{% else %}{% for element_il in ip_liste %}{% if element_il != blank %}{{ element_il }} {% endif %}{% endfor %}{% endif %} | {% assign nombre = 0 %}{% for groupe in steps.collect_logons.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_logons.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.echecs.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_privileges.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.effaces.doc_count %}{% endif %}{% endfor %}{% if nombre > 0 %}**{{ nombre }}**{% else %}0{% endif %} | {% if indice == ',' or indice == blank %}non recherché{% else %}{% assign nombre = 0 %}{% for groupe in steps.collect_forti_flux.output.aggregations.par_ip.buckets %}{% assign nom_court = ',' | append: groupe.key | append: ',' %}{% if indice contains nom_court %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }}{% endif %} | {% assign phrase = 'aucun' %}{% for agent in steps.agents_elastic.output.items %}{% assign nom_court_2 = agent.local_metadata.host.hostname | split: '.' | first | downcase %}{% if nom_court_2 == marque and phrase != 'online' %}{% assign phrase = agent.status %}{% endif %}{% endfor %}{{ phrase }} |
+                {% endif %}{% endfor %}
+                Une machine à 0 partout n'envoie peut-être pas ses journaux : ce n'est pas la preuve qu'elle est saine.
+
+                {% endif %}_Recherche : {{ consts.marge }} avant et après l'activité ({{ variables.debut }} - {{ variables.fin }}). « 0 » peut aussi vouloir dire que la source n'envoie rien. [Requêtes et résultats]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+          - name: lire_rapports
+            type: kibana.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/api/cases/{{ variables.case_id }}/comments/_find?perPage=100&sortOrder=asc"
+
+          - name: preserver_preuves
+            type: http
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              url: "{{ consts.recepteur_url }}/preuve"
+              method: POST
+              headers:
+                Content-Type: application/json
+              body:
+                case_id: "{{ variables.case_id }}"
+                execution_id: "{{ execution.id }}"
+                execute_par: "{{ execution.executedBy }}"
+                workflow_id: "{{ workflow.id }}"
+                workflow_nom: "{{ workflow.name }}"
+                operation: synthese
+                nom_preuve: "{{ variables.nom_preuve }}"
+                incident_defender: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+                case_nom: "MDE #{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }} - {{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.display_name }}"
+                resultats:
+                  identification:
+                    fenetre:
+                      debut: "{{ variables.debut }}"
+                      fin: "{{ variables.fin }}"
+                      marge: "{{ consts.marge }}"
+                    verdict_socle: "{{ variables.verdict }}"
+                    bilan_kits: "{{ variables.bilan_kits }}"
+                    conclusion: "{{ variables.conclusion }}"
+                    rapports_case: "${{ steps.lire_rapports.output }}"
+                    resultats:
+                      defender: "${{ steps.read_defender.output }}"
+                      agents_elastic: "${{ steps.agents_elastic.output }}"
+                      identite_entra: "${{ steps.collect_identity_entra.output }}"
+                      logons: "${{ steps.collect_logons.output }}"
+                      privileges: "${{ steps.collect_privileges.output }}"
+                      antiforensic: "${{ steps.collect_antiforensic.output }}"
+                      forti_flux: "${{ steps.collect_forti_flux.output }}"
+                      forti_vpn: "${{ steps.collect_forti_vpn.output }}"
+                      cisco_ise: "${{ steps.collect_cisco_ise.output }}"

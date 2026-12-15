@@ -1,77 +1,20 @@
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique# ls
-chaine	dossier.json  dossier.json.sha256  identification  kits
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique# cd kits/
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits# ls
-exfiltration
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits# cd exfiltration/
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits/exfiltration# ls
-ev-autres_machines-01.json	   ev-cloud-01.json	    host-pc-test-212
-ev-autres_machines-01.json.sha256  ev-cloud-01.json.sha256
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits/exfiltration# cd host-pc-test-212/
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits/exfiltration/host-pc-test-212# ls
-ev-acces_fichiers-01.json	  ev-fichiers-01.json.sha256	ev-usb-01.json
-ev-acces_fichiers-01.json.sha256  ev-reference-01.json		ev-usb-01.json.sha256
-ev-dns-01.json			  ev-reference-01.json.sha256	ev-volumes-01.json
-ev-dns-01.json.sha256		  ev-repetition-01.json		ev-volumes-01.json.sha256
-ev-fichiers-01.json		  ev-repetition-01.json.sha256
-root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits/exfiltration/host-pc-test-212# cat ev-usb-01.json
-{
-  "took": 4,
-  "timed_out": false,
-  "_shards": {
-    "total": 5,
-    "successful": 5,
-    "skipped": 1,
-    "failed": 0
-  },
-  "hits": {
-    "total": {
-      "value": 0,
-      "relation": "eq"
-    },
-    "max_score": null,
-    "hits": []
-  }
-}root@SIEM-SMB-Deb13:/srv/preuves/MDE-9128_TEST-Exfiltration_-collecte-dynamique/kits/exfiltration/host-pc-test-212# Read from remote host 10.0.0.110: Can't assign requested address
-Connection to 10.0.0.110 closed.
-client_loop: send disconnect: Broken pipe
-nathduch@MacBook-Pro-de-Nathanael ~ % ssh user@10.0.0.110
-user@10.0.0.110's password: 
-Linux SIEM-SMB-Deb13 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64
-
-The programs included with the Debian GNU/Linux system are free software;
-the exact distribution terms for each program are described in the
-individual files in /usr/share/doc/*/copyright.
-
-Debian GNU/Linux comes with ABSOLUTELY NO WARRANTY, to the extent
-permitted by applicable law.
-Last login: Mon Dec 14 21:41:33 2026 from 192.168.129.122
-user@SIEM-SMB-Deb13:~$ ls
-user@SIEM-SMB-Deb13:~$ cd /etc/samba/
-user@SIEM-SMB-Deb13:/etc/samba$ ls
-gdbcommands  smb.conf  smb.conf.orig
 user@SIEM-SMB-Deb13:/etc/samba$ nano smb.conf
 
   GNU nano 8.4                                  smb.conf                                            
+   workgroup = WORKGROUP
+   server string = Depot de preuves - labo forensic
+   server role = standalone server
+   server min protocol = SMB3
+   smb encrypt = required
+   map to guest = never
+   restrict anonymous = 2
+   disable netbios = yes
+   smb ports = 445
+   hosts allow = 127.0.0.1 10.0.0.0/24
+   hosts deny = 0.0.0.0/0
+   load printers = no
+   printing = bsd
+   printcap name = /dev/null
+   log file = /var/log/samba/log.%m
+   max log size = 1000
    logging = file
-
-[preuves]
-   path = /srv/preuves
-   valid users = preuves
-   read only = no
-   browseable = no
-   create mask = 0640
-   directory mask = 0750
-   # WORM : un fichier devient non modifiable / non supprimable après la période de grâce
-   # Audit : connexions, ouvertures, écritures, renommages, suppressions -> /var/log/samba/audit.log
-   vfs objects = full_audit worm
-   worm:grace_period = 300
-   full_audit:prefix = %u|%I|%m|%S
-   full_audit:success = connect disconnect openat pwrite renameat unlinkat mkdirat
-   full_audit:failure = connect openat pwrite renameat unlinkat
-   full_audit:facility = local5
-   full_audit:priority = notice
-
-
-^G Aide       ^O Écrire     ^F Chercher   ^K Couper     ^T Exécuter   ^C EmplacementM-U Annuler
-^X Quitter    ^R Lire fich. ^\ Remplacer  ^U Coller     ^J Justifier  ^/ Aller ligneM-E Refaire

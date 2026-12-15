@@ -1,4 +1,4 @@
-#install
+# install
 ```
 sudo apt update
 sudo apt install samba rsyslog acl
@@ -15,7 +15,7 @@ sudo smbpasswd -e svc-backup-elastic
 sudo smbpasswd -e bruno
 sudo smbpasswd -e alexi
 ```
-#repertoire
+# repertoire
 ```
 sudo groupadd preuves-readers
  
@@ -86,7 +86,7 @@ config /etc/samba/smb.conf
    full_audit:facility = local5
    full_audit:priority = notice
 ```
-#log
+# log
 ```
 sudo nano /etc/rsyslog.d/30-samba-audit.conf
 Ajouter :

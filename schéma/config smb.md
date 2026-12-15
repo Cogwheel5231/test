@@ -1,4 +1,5 @@
-install
+#install
+```
 sudo apt update
 sudo apt install samba rsyslog acl
  
@@ -13,8 +14,9 @@ sudo smbpasswd -a alexi
 sudo smbpasswd -e svc-backup-elastic
 sudo smbpasswd -e bruno
 sudo smbpasswd -e alexi
- 
-repertoire
+```
+#repertoire
+```
 sudo groupadd preuves-readers
  
 sudo usermod -aG preuves-readers bruno
@@ -83,7 +85,9 @@ config /etc/samba/smb.conf
    full_audit:failure = all
    full_audit:facility = local5
    full_audit:priority = notice
-log
+```
+#log
+```
 sudo nano /etc/rsyslog.d/30-samba-audit.conf
 Ajouter :
 local5.*    /var/log/samba/audit.log
@@ -100,9 +104,13 @@ sudo tail -f /var/log/samba/audit.log
 test WORM
 # Vérifier la version de Samba
 smbd --version
+```
  
 # Vérifier les permissions du répertoire
+```
 ls -ld /srv/preuves
- 
+```
 # Vérifier les utilisateurs Samba
+```
 sudo pdbedit -L
+```

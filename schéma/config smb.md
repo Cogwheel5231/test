@@ -6,14 +6,12 @@ sudo apt install samba rsyslog acl
 sudo adduser --no-create-home --disabled-password --disabled-login svc-backup-elastic
 sudo adduser --no-create-home --disabled-password --disabled-login bruno
 sudo adduser --no-create-home --disabled-password --disabled-login alexi
-set password
+```
+## set password
+```
 sudo smbpasswd -a svc-backup-elastic
 sudo smbpasswd -a bruno
 sudo smbpasswd -a alexi
- 
-sudo smbpasswd -e svc-backup-elastic
-sudo smbpasswd -e bruno
-sudo smbpasswd -e alexi
 ```
 # repertoire
 ```

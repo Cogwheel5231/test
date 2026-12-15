@@ -1,7 +1,219 @@
-  defender_incident: "logs-m365_defender.incident-*"
-  index_forti: "logs-fortinet_fortigate.log-*"
-  index_cisco: "logs-cisco_ise.log-*"
-  index_endpoint: "logs-system.security-*"
-  index_serveur: "logs-windows.forwarded-*"
-  index_system: "logs-system.system-*"
-  index_entra: "logs-entityanalytics_entra_id.entity-*"
+Nathanaël, j'ai parcouru ton workflow Investigation_Automatique_Incident. Mon avis est globalement positif sur l'architecture, mais plusieurs points méritent d'être corrigés avant de considérer ce workflow comme suffisamment fiable pour ton TFE.
+Ce qui m'intéresse particulièrement, c'est que tu ne te limites plus à automatiser une investigation : tu cherches également à assurer la traçabilité, la conservation des résultats et la reproductibilité des analyses.
+1. Mon évaluation globale
+Critère	Note	Avis
+Architecture générale	9/10	Bonne séparation entre identification, kits et enrichissement
+Automatisation	9/10	Très complète, avec plusieurs scénarios
+Investigation forensic	8/10	Bonne couverture, mais certains résultats peuvent être trompeurs
+Traçabilité	8/10	Exécutions, Case, identifiants et opérations de préservation
+Conservation des preuves	7/10	Bonne conception, mais dépend fortement du récepteur
+Fiabilité technique	6,5/10	Plusieurs risques de mauvaise interprétation ou d'échec silencieux
+Adaptation hospitalière	8,5/10	Prise en compte de la validation humaine et de la continuité des soins
+Ma note actuelle : 8/10 sur la conception
+Ce n'est pas une note de validation technique. Je n'ai pas exécuté le workflow et certains comportements restent à vérifier dans l'éditeur.
+2. Les points particulièrement réussis
+✅ A. L'architecture modulaire
+Tu as une séparation intéressante :
+Identification de l'incident Defender.
+Création ou récupération du Case.
+Identification des machines et comptes.
+Export initial des événements SIEM.
+Déclenchement des kits spécialisés.
+Enrichissement transversal.
+Synthèse automatique.
+Préservation des résultats.
+C'est une bonne architecture pour ton kit forensic.
+Elle permet de distinguer le socle d'investigation des analyses propres aux différents scénarios.
+✅ B. La gestion des incidents existants
+J'apprécie particulièrement :
+La recherche d'un Case existant.
+L'identification des alertes déjà traitées.
+L'ajout de nouvelles alertes.
+La synchronisation avec Defender.
+La conservation des conclusions précédentes.
+Cela évite de repartir systématiquement de zéro.
+✅ C. La préservation des preuves
+Ton mécanisme prévoit :
+Un identifiant de Case.
+Un identifiant d'exécution.
+Le workflow exécuté.
+L'opération réalisée.
+Une empreinte SHA-256.
+Une chaîne d'opérations.
+Une copie SMB avec contrôle d'intégrité.
+C'est cohérent avec les objectifs de traçabilité de ton TFE.
+Attention toutefois : une chaîne de hash ne démontre pas, à elle seule, l'authenticité de la source ou l'absence de modification avant la collecte.
+3. Les problèmes prioritaires
+J'en retiens six.
+🔴 P1. Le verdict Defender est trop déterminant
+Tu utilises :
+{% if classement == 'truePositive' %}
+  reel
+{% elsif classement == 'falsePositive' %}
+  faux_positif_probable
+{% elsif incident.status == 'resolved' and severite == 'low' %}
+  faux_positif_probable
+{% else %}
+  a_verifier
+{% endif %}
+Le problème concerne particulièrement :
+status = resolved
+severity = low
+Tu considères alors l'incident comme un faux positif probable.
+Or :
+Un incident résolu n'est pas nécessairement un faux positif.
+Il peut avoir été :
+Confirmé et corrigé.
+Contenu par Defender.
+Traité manuellement.
+Clôturé administrativement.
+Le risque est important puisque ce verdict conditionne le lancement des kits.
+Ma recommandation : ne jamais déduire un faux positif uniquement du statut resolved et de la sévérité low.
+🔴 P2. La collecte SIEM peut être considérée comme réalisée alors qu'elle a échoué
+Tu as :
+- name: preserver_siem
+  type: http
+  on-failure:
+    retry:
+      max-attempts: 3
+      delay: 5s
+    continue: true
+Puis :
+- name: noter_siem
+  type: data.set
+  if: "variables.siem_fait : non"
+  with:
+    siem_fait: "oui"
+Le problème est que siem_fait passe à oui sans contrôle explicite du succès de la préservation.
+Cela peut entraîner une situation où :
+L'export initial échoue.
+siem_fait devient oui.
+Les alertes suivantes ne déclenchent plus l'export initial.
+Il faudrait distinguer :
+Export demandé.
+Export réussi.
+Export incomplet.
+Export échoué.
+C'est une correction prioritaire pour la fiabilité forensic.
+🔴 P3. Le mécanisme d'identification peut sélectionner le mauvais incident
+Dans identifier_incident, tu recherches avec trois critères :
+should:
+  - term: incident_id
+  - term: alert_id
+  - term: alert.title
+minimum_should_match: 1
+ 
+Le problème est que les trois critères ne possèdent pas la même fiabilité.
+Un titre d'alerte peut correspondre à plusieurs incidents différents.
+Par exemple, plusieurs machines peuvent générer une alerte portant le même nom.
+Avec le tri par score puis date, tu risques de sélectionner un incident différent de celui qui a déclenché le workflow.
+Je privilégierais :
+Correspondance exacte sur incident_id.
+À défaut, correspondance exacte sur alert_id.
+Recherche par titre uniquement comme mécanisme de secours, avec vérification supplémentaire.
+L'identifiant Defender doit rester ta référence principale.
+🟠 P2. La fenêtre temporelle peut être incorrecte
+Tu utilises :
+gte: "{{ variables.debut_iso }}||-{{ consts.marge }}"
+lte: "{{ variables.fin_iso }}||+{{ consts.marge }}"
+ 
+L'approche est pertinente : tu prends une marge de 24 heures avant et après l'activité identifiée.
+Cependant, deux points méritent attention.
+Premier problème :
+Les dates proviennent des alertes Defender. Il faut vérifier que les champs first_activity_datetime et last_activity_datetime sont systématiquement disponibles et correctement interprétés.
+Deuxième problème :
+Ton export peut avoir lieu avant la fin de la fenêtre d'investigation.
+Tu as déjà prévu un avertissement dans le rapport, ce qui est très bien.
+Mais il reste une question importante :
+Comment garantis-tu que les événements apparaissant après le premier export seront également préservés ?
+Ton mécanisme de nouvelles opérations semble pouvoir répondre à ce besoin, à condition qu'une nouvelle collecte soit effectivement déclenchée.
+🟠 P2. Certaines recherches peuvent donner des résultats incomplets
+Un exemple intéressant :
+- name: collect_privileges
+Tu recherches les événements :
+4672
+4728
+4732
+4756
+Puis tu appliques :
+post_filter:
+  terms:
+    event.code:
+      - "4728"
+      - "4732"
+      - "4756"
+Conséquence :
+Les agrégations peuvent prendre en compte 4672.
+Les documents retournés excluent 4672.
+Ce comportement peut être volontaire, mais il faut le documenter pour éviter une mauvaise interprétation.
+Autre exemple : les recherches fondées sur les noms de machines.
+Tu réduis certains noms à leur partie avant le premier point.
+Cela fonctionne pour beaucoup de postes Windows, mais peut provoquer des collisions entre deux machines possédant le même nom court dans des domaines différents.
+Dans un environnement hospitalier comportant plusieurs domaines ou segments réseau, c'est un risque à prendre en compte.
+🔴 P1. La synthèse peut présenter une conclusion trop rassurante
+C'est probablement le point que je trouve le plus important sur le plan méthodologique.
+Dans ta conclusion, tu peux produire :
+Aucune collecte proposée : les recherches ont abouti et n'ont rien trouvé d'anormal.
+Or, une recherche qui ne retourne aucun résultat ne démontre pas nécessairement l'absence d'activité malveillante.
+Il faut distinguer :
+Situation	Interprétation
+Recherche exécutée, données présentes, aucun événement suspect	Aucun indicateur identifié dans le périmètre analysé
+Recherche exécutée, aucun événement	Résultat non concluant sans vérification de la couverture
+Source indisponible	Investigation incomplète
+Recherche échouée	Investigation incomplète
+Fenêtre de collecte non terminée	Résultat provisoire
+Je te recommande de rendre cette distinction systématique dans les conclusions.
+C'est particulièrement important si les rapports doivent ensuite être utilisés dans un contexte d'expertise ou de procédure judiciaire.
+4. Quelques anomalies supplémentaires
+Voici les éléments techniques que je vérifierais également.
+Élément	Problème potentiel
+recepteur_url	Contient du HTML au lieu d'une URL simple dans le texte transmis
+&gt; et &lt;	Entités HTML à remplacer si elles existent réellement dans le YAML
+variables.verdict	Vérifier que la valeur de verdict_socle est bien accessible comme variable
+obs_hote	La branche utilisant join semble ne rien afficher, contrairement à la branche de secours
+kits_actifs	Vérifier que les valeurs comparées correspondent bien aux identifiants retournés par l'API
+read_defender	Limite de 100 alertes et dépendance au champ utilisé pour le collapse
+tag_alerte	Le tag sert de marqueur de traitement, même si certains kits ont échoué
+consigner_preuve	La condition de copie SMB semble pouvoir annoncer une copie conforme alors que certaines opérations manquent
+Pour les points de syntaxe et d'exécution, à vérifier dans l'éditeur de ta version Elastic.
+Documentation officielle :
+Elastic Workflows
+5. Mon avis sur la partie forensic
+Ton workflow possède désormais trois fonctions distinctes.
+1. Investigation
+Il identifie les éléments potentiellement liés à l'incident.
+2. Analyse
+Il interprète les événements et propose une gravité.
+3. Préservation
+Il transmet les résultats à ton récepteur pour conservation.
+Cette séparation est intéressante.
+Cependant, je distinguerais encore plus explicitement :
+Les événements collectés et les conclusions produites à partir de ces événements.
+Par exemple :
+Un événement Windows 4625 est une donnée issue d'une source.
+Le nombre de connexions échouées est un résultat de traitement.
+La conclusion « compromission suspectée » est une interprétation.
+Les trois peuvent être conservés, mais ils n'ont pas la même valeur probatoire.
+Dans ton TFE, cette distinction renforcera considérablement ta méthodologie.
+6. Mes priorités avant de continuer
+Je ne te conseillerais pas d'ajouter davantage de fonctionnalités maintenant.
+Je procéderais dans cet ordre :
+Priorité	Amélioration
+🔴 P1	Fiabiliser l'identification de l'incident Defender
+🔴 P1	Vérifier le succès réel des opérations de préservation
+🔴 P1	Corriger la logique de verdict et les conclusions trop affirmatives
+🟠 P2	Contrôler la couverture des sources SIEM
+🟠 P2	Fiabiliser les correspondances machines/comptes
+🟠 P2	Gérer les collectes incomplètes et les relances
+🟢 P3	Simplifier les templates Liquid particulièrement longs
+Mon verdict
+Tu as une architecture sérieuse pour un TFE de bachelier en cybersécurité.
+Ton principal défi n'est plus d'ajouter des recherches ou des kits, mais de démontrer que :
+Le workflow traite le bon incident.
+Les résultats correspondent au périmètre annoncé.
+Les échecs sont détectés et signalés.
+Les éléments collectés sont préservés et vérifiables.
+Les conclusions ne dépassent pas ce que les données permettent d'affirmer.
+Une question importante pour la suite
+Dans ton architecture actuelle, est-ce que ton récepteur Python renvoie une confirmation uniquement après avoir écrit, calculé le SHA-256 et vérifié la copie SMB, ou répond-il dès qu'il a reçu les données ?
+Cette différence est essentielle pour déterminer si ton workflow peut réellement considérer une preuve comme préservée.

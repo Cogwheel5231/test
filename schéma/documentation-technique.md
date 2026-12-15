@@ -163,4 +163,20 @@ Communication :
 | entré  | TCP 445     |
 | IP     | 10.204.2.22 |
 
-
+ip :
+SRSX-TST-ELKEA1
+siem 
+10.204.2.20
+ 
+SRSX-TST-ELKST1
+linux onboardé 
+python
+10.204.2.21
+ 
+SRSX-TST-ELKWI1
+windows onboardé 
+10.204.2.22
+ 
+SRSX-TST-SMB1
+smb
+10.204.2.23

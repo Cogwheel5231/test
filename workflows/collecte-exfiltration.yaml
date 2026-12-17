@@ -1,0 +1,750 @@
+# KIT FORENSIC - COLLECTE exfiltration (Windows, stack 9.5.x)
+# Question : Des données ont-elles été préparées puis envoyées hors du poste, et par quel moyen ?
+# Moyen : osquery, requêtes SELECT uniquement, après l'accord d'un humain. Aucun script déposé sur le poste.
+# Chaque question avec résultat donne un fichier de preuve. Une question sans résultat est notée dans le manifeste.
+name: collecte-exfiltration
+description: "Kit forensic - scénario exfiltration : 11 questions posées au poste par osquery, preuves hachées et copiées sur le SMB, après validation humaine."
+enabled: true
+tags: [forensic, kit, collecte, exfiltration]
+
+triggers:
+  - type: manual
+    inputs:
+      - name: case_id
+        type: string
+        required: true
+        description: "Case de l'incident : le poste et le compte sont lus dans les alertes Defender"
+      - name: hote
+        type: string
+        required: false
+        default: ""
+        description: "Nom du poste, seulement pour en choisir un autre que celui de l'alerte"
+      - name: motif
+        type: string
+        required: false
+        default: "Des données ont-elles été préparées puis envoyées hors du poste, et par quel moyen ?"
+        description: "Question d'investigation justifiant la collecte (consignée)"
+      - name: jours
+        type: string
+        required: false
+        default: "14"
+        description: "Période de recherche en jours, de 1 à 30"
+
+consts:
+  version: "1"
+  index_defender: "logs-m365_defender.incident-*"
+  index_osquery: "logs-osquery_manager.result-*"
+  postes_exclus: "siem-dc"       # séparés par des virgules : jamais de collecte sur ces machines
+  lignes_max: 2000
+  journaux_bruts:
+    - 'C:\Windows\System32\winevt\Logs\Security.evtx'
+    - 'C:\Windows\System32\winevt\Logs\System.evtx'
+    - 'C:\Windows\System32\winevt\Logs\Microsoft-Windows-PowerShell%4Operational.evtx'
+  questions:
+    - "processus¦Quels programmes tournent en ce moment ?"
+    - "connexions¦Avec qui le poste communique-t-il maintenant ?"
+    - "ports_ouverts¦Quels ports sont ouverts sur le poste ?"
+    - "dns¦Quels noms le poste vient-il de demander au DNS ?"
+    - "sites_partage¦Des sites de partage de fichiers ont-ils été visités ?"
+    - "archives¦Des archives ont-elles été préparées ?"
+    - "outils_transfert¦Des outils de transfert ou de compression ont-ils servi ? (Prefetch)"
+    - "cles_usb¦Quelles clés USB ont été branchées ?"
+    - "partages¦Quels dossiers sont partagés sur le réseau ?"
+    - "powershell¦Quelles commandes PowerShell ont été lancées ?"
+    - "journal_efface¦Les journaux ont-ils été effacés ?"
+
+outputs:
+  - name: statut
+    type: string
+
+settings:
+  timeout: 73h
+  max-step-size: "25mb"
+
+steps:
+  # -------------------------------------------------------------------
+  # 1. Cible : le poste de l'alerte, agent en ligne
+  # -------------------------------------------------------------------
+  - name: preparer
+    type: data.set
+    with:
+      suffixe: "{{ execution.id | slice: 0, 8 }}"
+      lien: "{{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions"
+      case_pret: "non"
+      osquery_fini: "non"
+      preuves: ""
+      details: ""
+      jours: "{% assign jours = inputs.jours | plus: 0 | round %}{% if jours < 1 %}1{% elsif jours > 30 %}30{% else %}{{ jours }}{% endif %}"
+
+  # L'investigation réécrit la description du Case : attendre qu'elle ait fini (3 min au plus)
+  - name: attendre_case
+    type: while
+    condition: "not variables.case_pret : oui"
+    max-iterations:
+      limit: 18
+      on-limit: continue
+    steps:
+      - name: lire_case
+        type: cases.getCase
+        with:
+          case_id: "{{ inputs.case_id }}"
+          include_comments: false
+      - name: etat_case
+        type: data.set
+        with:
+          case_pret: "{% if steps.lire_case.output.case.description contains 'Analyse automatique en cours' %}non{% else %}oui{% endif %}"
+      - name: pause_case
+        type: wait
+        if: "variables.case_pret : non"
+        with:
+          duration: 10s
+
+  - name: incident
+    type: data.set
+    with:
+      incident_id: "{% for t in steps.lire_case.output.case.tags %}{% if t contains 'defender-incident-' %}{{ t | replace: 'defender-incident-', '' }}{% break %}{% endif %}{% endfor %}"
+
+  - name: lire_alertes
+    type: elasticsearch.search
+    on-failure:
+      continue: true
+    with:
+      index: "{{ consts.index_defender }}"
+      size: 50
+      sort:
+        - "@timestamp": { order: desc }
+      query:
+        term: { m365_defender.incident.alert.incident_id: "{{ variables.incident_id | default: 'aucun' }}" }
+
+  - name: cible
+    type: data.set
+    with:
+      hote_court: "{% assign r = inputs.hote | strip %}{% for doc in steps.lire_alertes.output.hits.hits %}{% for e in doc._source.m365_defender.incident.alert.evidence %}{% assign m = e.hostName | default: e.host_name | default: e.device_dns_name | default: e.deviceDnsName %}{% if r == blank and m != blank %}{% assign r = m %}{% endif %}{% endfor %}{% endfor %}{{ r | downcase | split: '.' | first | remove: '\"' | remove: '*' | remove: ' ' }}"
+      compte: "{% assign r = '' %}{% for doc in steps.lire_alertes.output.hits.hits %}{% for e in doc._source.m365_defender.incident.alert.evidence %}{% assign c = e.user_account.account_name | default: e.userAccount.accountName %}{% if r == blank and c != blank %}{% assign r = c %}{% endif %}{% endfor %}{% endfor %}{{ r | downcase }}"
+      domaine: "{% assign r = '' %}{% for doc in steps.lire_alertes.output.hits.hits %}{% for e in doc._source.m365_defender.incident.alert.evidence %}{% assign u = e.url | default: e.urls[0] %}{% if r == blank and u != blank %}{% assign r = u | split: '://' | last | split: '/' | first | split: ':' | first %}{% endif %}{% endfor %}{% endfor %}{{ r | downcase }}"
+
+  # Apostrophes doublées : ces textes entrent dans les requêtes SQL
+  - name: cible_sql
+    type: data.set
+    with:
+      compte_sql: >-
+        {{- variables.compte | replace: "'", "''" -}}
+      domaine_sql: >-
+        {{- variables.domaine | replace: "'", "''" -}}
+      exclu: "{% assign liste = consts.postes_exclus | downcase | remove: ' ' | split: ',' %}{% if liste contains variables.hote_court %}oui{% else %}non{% endif %}"
+      depot_case: "{% if variables.incident_id != blank %}MDE-{{ variables.incident_id }}{% else %}CASE-{{ inputs.case_id | slice: 0, 8 }}{% endif %}"
+      depot_racine: "2_kit/exfiltration/{{ variables.hote_court }}/{{ 'now' | date: '%Y-%m-%d_%Hh%M', 'UTC' }}-UTC_{{ variables.suffixe }}"
+
+  - name: agent_fleet
+    type: kibana.request
+    with:
+      method: GET
+      path: /api/fleet/agents
+      query:
+        perPage: 5
+        kuery: 'local_metadata.host.hostname : "{{ variables.hote_court | default: "aucun-poste" }}"'
+
+  - name: agent_choisi
+    type: data.set
+    with:
+      agent_id: "{% for agent in steps.agent_fleet.output.items %}{% assign systeme = agent.local_metadata.os.family | append: ' ' | append: agent.local_metadata.os.platform | downcase %}{% if agent.status == 'online' and systeme contains 'windows' %}{{ agent.id }}{% break %}{% endif %}{% endfor %}"
+
+  - name: verifier_cible
+    type: data.set
+    with:
+      blocage: "{% if variables.hote_court == blank %}aucun poste dans les alertes Defender : relancer à la main en indiquant le poste{% elsif variables.exclu == 'oui' %}ce poste est dans la liste des postes exclus{% elsif variables.agent_id == blank %}aucun agent Elastic en ligne sur ce poste Windows{% else %}aucun{% endif %}"
+
+  - name: expliquer_blocage
+    type: cases.addComment
+    if: "not variables.blocage : aucun"
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        ## Collecte exfiltration : impossible
+        Poste : `{{ variables.hote_court | default: 'inconnu' }}`. Raison : {{ variables.blocage }}. Rien n'a été lu. [Exécution]({{ variables.lien }})
+
+  - name: sortie_blocage
+    type: workflow.output
+    if: "not variables.blocage : aucun"
+    with:
+      statut: impossible
+
+  # -------------------------------------------------------------------
+  # 2. Accord humain : rien n'est lu sur le poste avant
+  # -------------------------------------------------------------------
+  # Décalage propre à chaque scénario : deux kits n'écrivent pas en même temps en haut du Case
+  - name: decalage
+    type: wait
+    with:
+      duration: 30s
+
+  - name: lire_description
+    type: cases.getCase
+    on-failure:
+      continue: true
+    with:
+      case_id: "{{ inputs.case_id }}"
+      include_comments: false
+
+  - name: preparer_demande
+    type: data.set
+    with:
+      description_case: "{{ steps.lire_description.output.case.description }}"
+      description_lue: "{% if steps.lire_description.output.case.description != blank %}oui{% else %}non{% endif %}"
+      ligne_demande: "**ACTION REQUISE : collecte exfiltration sur `{{ variables.hote_court }}` : [CLIQUER ICI POUR RÉPONDRE]({{ variables.lien }})**"
+
+  # La demande d'un autre kit, s'il y en a une, est gardée
+  - name: demande_en_haut
+    type: cases.setDescription
+    if: "variables.description_lue : oui"
+    on-failure:
+      continue: true
+    with:
+      case_id: "{{ inputs.case_id }}"
+      description: "{% assign sep = '—————' %}{% if variables.description_case contains sep %}{% assign suite = sep | append: '\n\n' | append: variables.ligne_demande %}{{ variables.description_case | replace_first: sep, suite }}{% else %}{{ variables.ligne_demande }}\n\n{{ variables.description_case }}{% endif %}"
+
+  - name: validation
+    type: waitForInput
+    timeout: 72h
+    with:
+      message: |
+        ## Collecte exfiltration à valider
+        | | |
+        |---|---|
+        | Poste | **{{ variables.hote_court }}** |
+        | Compte de l'alerte | {{ variables.compte | default: 'aucun' }} |
+        | Domaine de l'alerte | {{ variables.domaine | default: 'aucun' }} |
+        | Période | {{ variables.jours }} derniers jours |
+        | Motif | {{ inputs.motif }} |
+
+        **Collecté** : programmes et connexions en cours, ports ouverts, cache DNS, **visites de sites de partage de fichiers** (pas le reste de l'historique web), archives présentes (noms et empreintes), outils de transfert exécutés, clés USB branchées, dossiers partagés, commandes PowerShell.
+
+        **Non collecté** : contenu des documents, mails, mots de passe, cookies.
+
+        **Journaux .evtx complets (Security, System, PowerShell)** : copiés aussi, sauf si vous répondez `true` à « sans_journaux ». Ils contiennent l'activité de tous les comptes du poste.
+
+        **Impact** : lecture seule, aucun script déposé. L'agent laisse quand même quelques traces (journaux, mémoire).
+      schema:
+        type: object
+        properties:
+          vrai_positif:
+            type: boolean
+            title: "C'est un vrai incident (vrai positif)"
+          approuve:
+            type: boolean
+            title: "J'autorise cette collecte"
+          sans_journaux:
+            type: boolean
+            title: "NE PAS copier les journaux Windows complets (.evtx)"
+          justification:
+            type: string
+            title: "Justification (consignée dans le Case)"
+            minLength: 10
+        required: ["vrai_positif", "approuve", "justification"]
+
+  - name: reponse
+    type: data.set
+    with:
+      r_approuve: "{{ steps.validation.output.response.approuve | append: '' }}"
+      r_vrai: "{{ steps.validation.output.response.vrai_positif | append: '' }}"
+      r_sans: "{{ steps.validation.output.response.sans_journaux | append: '' }}"
+      justification: "{{ steps.validation.output.response.justification | append: '' | strip_newlines | strip }}"
+      approbateur: "{{ steps.validation.output.respondedBy | default: execution.executedBy | default: 'inconnu' }}"
+      decide_le: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
+
+  - name: decision
+    type: data.set
+    with:
+      verdict: "{% if variables.r_vrai == 'true' %}vrai positif{% else %}faux positif{% endif %}"
+      justifie: "{% if variables.justification == blank or variables.justification contains 'your_input' %}non{% else %}oui{% endif %}"
+      approuve: "{% if variables.r_approuve == 'true' and variables.r_vrai == 'true' and variables.justification != blank %}{% if variables.justification contains 'your_input' %}non{% else %}oui{% endif %}{% else %}non{% endif %}"
+      veut_bruts: "{% if variables.r_sans == 'true' %}non{% else %}oui{% endif %}"
+
+  - name: consigner_decision
+    type: cases.addComment
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        ## Collecte exfiltration sur `{{ variables.hote_court }}` : {% if variables.approuve == 'oui' %}autorisée{% else %}refusée{% endif %}
+        | Élément | Détail |
+        |---|---|
+        | Qualification | {{ variables.verdict }} |
+        | Décision | {{ variables.approbateur }}, le {{ 'now' | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }} |
+        | Justification | {{ variables.justification | replace: '|', '│' }}{% if variables.justifie == 'non' %} **(manquante : refus automatique)**{% endif %} |
+        | Motif | {{ inputs.motif | strip_newlines | replace: '|', '│' }} |
+        | Période | {{ variables.jours }} derniers jours |
+        | Journaux .evtx complets | {% if variables.approuve == 'oui' %}{{ variables.veut_bruts }}{% else %}non{% endif %} |
+
+  - name: relire_description
+    type: cases.getCase
+    on-failure:
+      continue: true
+    with:
+      case_id: "{{ inputs.case_id }}"
+      include_comments: false
+
+  - name: preparer_resultat
+    type: data.set
+    with:
+      description_case: "{{ steps.relire_description.output.case.description }}"
+      demande_visible: "{% if steps.relire_description.output.case.description contains variables.ligne_demande %}oui{% else %}non{% endif %}"
+      ligne_decision: "**Collecte exfiltration sur `{{ variables.hote_court }}` : {% if variables.approuve == 'oui' %}acceptée{% else %}refusée{% endif %}** ({{ variables.verdict }}). Détail dans les commentaires. [Exécution]({{ variables.lien }})"
+
+  - name: decision_en_haut
+    type: cases.setDescription
+    if: "variables.demande_visible : oui"
+    on-failure:
+      continue: true
+    with:
+      case_id: "{{ inputs.case_id }}"
+      description: "{{ variables.description_case | replace: variables.ligne_demande, variables.ligne_decision }}"
+
+  - name: deposer_decision
+    type: http
+    connector-id: "connecteur-preuves"
+    timeout: 120s
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+      continue: true
+    with:
+      path: "/"
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        case_id: "{{ variables.depot_case }}"
+        racine: "{{ variables.depot_racine }}"
+        dossier: "{{ variables.depot_racine }}"
+        nom: "decision.json"
+        workflow: "{{ workflow.name }}"
+        version: "{{ consts.version }}"
+        execution_id: "{{ execution.id }}"
+        commande: "Décision de collecte exfiltration sur {{ variables.hote_court }}"
+        contenu:
+          qualification: "{{ variables.verdict }}"
+          collecte_autorisee: "{{ variables.approuve }}"
+          journaux_evtx_complets: "{% if variables.approuve == 'oui' %}{{ variables.veut_bruts }}{% else %}non{% endif %}"
+          justification: "{{ variables.justification }}"
+          decide_par: "{{ variables.approbateur }}"
+          decide_le: "{{ variables.decide_le }}"
+          motif: "{{ inputs.motif }}"
+          poste: "{{ variables.hote_court }}"
+          case_kibana: "{{ inputs.case_id }}"
+
+  - name: sortie_refus
+    type: workflow.output
+    if: "variables.approuve : non"
+    with:
+      statut: refusee
+
+  # -------------------------------------------------------------------
+  # 3. osquery : lecture seule, un seul poste
+  # -------------------------------------------------------------------
+  - name: debut
+    type: data.set
+    with:
+      debut_collecte: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
+
+  - name: osquery_windows
+    type: kibana.request
+    with:
+      method: POST
+      path: /api/osquery/live_queries
+      headers:
+        kbn-xsrf: "true"
+      body:
+        agent_ids: ["{{ variables.agent_id }}"]
+        case_ids: ["{{ inputs.case_id }}"]
+        queries:
+          - id: processus
+            query: >-
+              SELECT p.pid, p.name, p.path, p.cmdline, pp.name AS parent, datetime(p.start_time, 'unixepoch') AS demarre_utc, (coalesce(p.name, '-') || ' lancé par ' || coalesce(pp.name, '-') || ' : ' || coalesce(substr(p.cmdline, 1, 120), '-')) AS resume, CASE WHEN (lower(p.path) LIKE '%\users\public\%' OR lower(p.path) LIKE '%\downloads\%' OR lower(p.path) LIKE '%\temp\%' OR (lower(p.path) LIKE '%\appdata\%' AND lower(p.path) NOT LIKE '%\appdata\local\microsoft\%')) THEN 'oui' ELSE 'non' END AS a_voir FROM processes p LEFT JOIN processes pp ON pp.pid = p.parent;
+            timeout: 180
+          - id: connexions
+            query: >-
+              SELECT DISTINCT p.name, p.path, s.remote_address, s.remote_port, s.state, (coalesce(p.name, '-') || ' vers ' || coalesce(s.remote_address, '-') || ':' || coalesce(s.remote_port, '-')) AS resume, CASE WHEN (lower(p.path) LIKE '%\users\public\%' OR lower(p.path) LIKE '%\downloads\%' OR lower(p.path) LIKE '%\temp\%' OR (lower(p.path) LIKE '%\appdata\%' AND lower(p.path) NOT LIKE '%\appdata\local\microsoft\%')) THEN 'oui' ELSE 'non' END AS a_voir FROM process_open_sockets s LEFT JOIN processes p USING (pid) WHERE s.remote_address NOT IN ('', '0', '0.0.0.0', '127.0.0.1', '::', '::1');
+            timeout: 180
+          - id: ports_ouverts
+            query: >-
+              SELECT DISTINCT p.name, p.path, l.protocol, l.address, l.port, (coalesce(p.name, '-') || ' écoute sur ' || coalesce(l.address, '-') || ':' || coalesce(l.port, '-')) AS resume, CASE WHEN (lower(p.path) LIKE '%\users\public\%' OR lower(p.path) LIKE '%\downloads\%' OR lower(p.path) LIKE '%\temp\%' OR (lower(p.path) LIKE '%\appdata\%' AND lower(p.path) NOT LIKE '%\appdata\local\microsoft\%')) THEN 'oui' ELSE 'non' END AS a_voir FROM listening_ports l LEFT JOIN processes p USING (pid) WHERE l.port > 0 AND l.address NOT IN ('127.0.0.1', '::1');
+            timeout: 180
+          - id: dns
+            query: >-
+              SELECT DISTINCT name, type, (coalesce(name, '-')) AS resume, CASE WHEN ('{{ variables.domaine_sql }}' <> '' AND instr(lower(name), '{{ variables.domaine_sql }}') > 0) OR lower(name) LIKE '%mega.nz' OR lower(name) LIKE '%mega.io' OR lower(name) LIKE '%wetransfer.com' OR lower(name) LIKE '%dropbox.com' OR lower(name) LIKE '%drive.google.com' OR lower(name) LIKE '%gofile.io' OR lower(name) LIKE '%transfer.sh' OR lower(name) LIKE '%file.io' OR lower(name) LIKE '%pastebin.com' OR lower(name) LIKE '%sendspace.com' OR lower(name) LIKE '%mediafire.com' OR lower(name) LIKE '%onedrive.live.com' OR lower(name) LIKE '%1drv.ms' OR lower(name) LIKE '%box.com' OR lower(name) LIKE '%smash.com' OR lower(name) LIKE '%swisstransfer.com' THEN 'oui' ELSE 'non' END AS a_voir FROM dns_cache WHERE name NOT LIKE '%.arpa' LIMIT 500;
+            timeout: 180
+          - id: sites_partage
+            query: >-
+              SELECT datetime AS visite_utc, user AS compte, browser, hostname, url, title, (coalesce(datetime, '-') || ' ' || coalesce(user, '-') || ' ' || coalesce(substr(url, 1, 140), '-')) AS resume, CASE WHEN 1 = 1 THEN 'oui' ELSE 'non' END AS a_voir FROM elastic_browser_history WHERE timestamp > (strftime('%s', 'now') - {{ variables.jours }} * 86400) AND (lower(hostname) = 'mega.nz' OR lower(hostname) LIKE '%.mega.nz' OR lower(hostname) = 'mega.io' OR lower(hostname) LIKE '%.mega.io' OR lower(hostname) = 'wetransfer.com' OR lower(hostname) LIKE '%.wetransfer.com' OR lower(hostname) = 'dropbox.com' OR lower(hostname) LIKE '%.dropbox.com' OR lower(hostname) = 'drive.google.com' OR lower(hostname) LIKE '%.drive.google.com' OR lower(hostname) = 'gofile.io' OR lower(hostname) LIKE '%.gofile.io' OR lower(hostname) = 'transfer.sh' OR lower(hostname) LIKE '%.transfer.sh' OR lower(hostname) = 'file.io' OR lower(hostname) LIKE '%.file.io' OR lower(hostname) = 'pastebin.com' OR lower(hostname) LIKE '%.pastebin.com' OR lower(hostname) = 'sendspace.com' OR lower(hostname) LIKE '%.sendspace.com' OR lower(hostname) = 'mediafire.com' OR lower(hostname) LIKE '%.mediafire.com' OR lower(hostname) = 'onedrive.live.com' OR lower(hostname) LIKE '%.onedrive.live.com' OR lower(hostname) = '1drv.ms' OR lower(hostname) LIKE '%.1drv.ms' OR lower(hostname) = 'box.com' OR lower(hostname) LIKE '%.box.com' OR lower(hostname) = 'smash.com' OR lower(hostname) LIKE '%.smash.com' OR lower(hostname) = 'swisstransfer.com' OR lower(hostname) LIKE '%.swisstransfer.com' OR ('{{ variables.domaine_sql }}' <> '' AND instr(lower(url), '{{ variables.domaine_sql }}') > 0)) ORDER BY timestamp DESC LIMIT 2000;
+            timeout: 180
+          - id: archives
+            query: >-
+              SELECT f.path, f.size, datetime(f.btime, 'unixepoch') AS cree_utc, datetime(f.mtime, 'unixepoch') AS modifie_utc, h.sha256, (coalesce(datetime(f.btime, 'unixepoch'), '-') || ' ' || coalesce(f.path, '-') || ' (' || coalesce(f.size, '-') || ' octets)') AS resume, CASE WHEN f.btime > (strftime('%s', 'now') - {{ variables.jours }} * 86400) THEN 'oui' ELSE 'non' END AS a_voir FROM file f LEFT JOIN hash h ON h.path = f.path WHERE (f.path LIKE 'C:\Users\%\Downloads\%' OR f.path LIKE 'C:\Users\%\Desktop\%' OR f.path LIKE 'C:\Users\%\Documents\%' OR f.path LIKE 'C:\Users\%\AppData\Local\Temp\%' OR f.path LIKE 'C:\Users\Public\%' OR f.path LIKE 'C:\Windows\Temp\%' OR f.path LIKE 'C:\ProgramData\%') AND f.type = 'regular' AND f.size < 209715200 AND (lower(f.path) LIKE '%.zip' OR lower(f.path) LIKE '%.rar' OR lower(f.path) LIKE '%.7z' OR lower(f.path) LIKE '%.tar' OR lower(f.path) LIKE '%.gz' OR lower(f.path) LIKE '%.cab' OR lower(f.path) LIKE '%.001') LIMIT 1000;
+            timeout: 180
+          - id: outils_transfert
+            query: >-
+              SELECT filename, datetime(last_run_time, 'unixepoch') AS derniere_utc, run_count, other_run_times, path, (coalesce(filename, '-') || ' lancé ' || coalesce(run_count, '-') || ' fois, dernière : ' || coalesce(datetime(last_run_time, 'unixepoch'), '-')) AS resume, CASE WHEN lower(filename) IN ('rclone.exe', 'winscp.exe', 'filezilla.exe', 'megasync.exe', 'pscp.exe', 'psftp.exe', 'sftp.exe', 'scp.exe', 'ftp.exe', 'curl.exe', 'robocopy.exe', '7z.exe', '7zg.exe', '7zfm.exe', 'winrar.exe', 'rar.exe', 'tar.exe', 'restic.exe', 'bitsadmin.exe', 'certutil.exe', 'anydesk.exe', 'teamviewer.exe') THEN 'oui' ELSE 'non' END AS a_voir FROM prefetch WHERE last_run_time > (strftime('%s', 'now') - {{ variables.jours }} * 86400) ORDER BY last_run_time DESC LIMIT 1000;
+            timeout: 180
+          - id: cles_usb
+            query: >-
+              SELECT key, data AS appareil, datetime(mtime, 'unixepoch') AS cle_modifiee_utc, (coalesce(data, '-') || ', clé de registre modifiée le ' || coalesce(datetime(mtime, 'unixepoch'), '-')) AS resume, CASE WHEN mtime > (strftime('%s', 'now') - {{ variables.jours }} * 86400) THEN 'oui' ELSE 'non' END AS a_voir FROM registry WHERE key LIKE 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USBSTOR\%\%' AND name = 'FriendlyName';
+            timeout: 180
+          - id: partages
+            query: >-
+              SELECT name, path, description, type_name, (coalesce(name, '-') || ' : ' || coalesce(path, '-')) AS resume, CASE WHEN name NOT LIKE '%$' THEN 'oui' ELSE 'non' END AS a_voir FROM shared_resources;
+            timeout: 180
+          - id: powershell
+            query: >-
+              SELECT * FROM (SELECT datetime, eventid, json_extract(data, '$.EventData.ScriptBlockText') AS commande, json_extract(data, '$.EventData.Path') AS fichier, data, (coalesce(datetime, '-') || ' ' || coalesce(substr(json_extract(data, '$.EventData.ScriptBlockText'), 1, 120), '-')) AS resume, CASE WHEN instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'downloadstring') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'downloadfile') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'invoke-webrequest') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'frombase64string') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), '-encodedcommand') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'invoke-expression') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'net user ') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'add-localgroupmember') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'sekurlsa') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'compress-archive') > 0 OR instr(lower(json_extract(data, '$.EventData.ScriptBlockText')), 'uploadfile') > 0 THEN 'oui' ELSE 'non' END AS a_voir FROM windows_eventlog WHERE channel = 'Microsoft-Windows-PowerShell/Operational' AND eventid = 4104 AND time_range = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-{{ variables.jours }} days')) LIMIT 500;
+            timeout: 180
+          - id: journal_efface
+            query: >-
+              SELECT * FROM (SELECT datetime, eventid, channel, json_extract(data, '$.UserData.LogFileCleared.SubjectUserName') AS compte, data, (coalesce(datetime, '-') || ' journal ' || coalesce(channel, '-') || ' effacé par ' || coalesce(json_extract(data, '$.UserData.LogFileCleared.SubjectUserName'), '-')) AS resume, 'oui' AS a_voir FROM windows_eventlog WHERE channel = 'Security' AND eventid = 1102 UNION ALL SELECT datetime, eventid, channel, json_extract(data, '$.UserData.LogFileCleared.SubjectUserName') AS compte, data, (coalesce(datetime, '-') || ' journal ' || coalesce(channel, '-') || ' effacé par ' || coalesce(json_extract(data, '$.UserData.LogFileCleared.SubjectUserName'), '-')) AS resume, 'oui' AS a_voir FROM windows_eventlog WHERE channel = 'System' AND eventid = 104);
+            timeout: 180
+
+  - name: attendre_osquery
+    type: while
+    condition: "not variables.osquery_fini : oui"
+    max-iterations:
+      limit: 36                   # 36 x 10 s = 6 min
+      on-limit: continue
+    steps:
+      - name: pause_osquery
+        type: wait
+        with:
+          duration: 10s
+      - name: statut_osquery
+        type: kibana.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/api/osquery/live_queries/{{ steps.osquery_windows.output.data.action_id }}"
+      - name: maj_osquery
+        type: data.set
+        with:
+          osquery_fini: "{% if steps.statut_osquery.output.data.status == 'completed' %}oui{% else %}non{% endif %}"
+
+  - name: indexation
+    type: wait
+    with:
+      duration: 10s
+
+  # Message exact des questions en échec : conservé dans le manifeste
+  - name: r_erreurs
+    type: elasticsearch.search
+    on-failure:
+      continue: true
+    with:
+      index: ".logs-osquery_manager.action.responses*,logs-osquery_manager.action.responses*"
+      ignore_unavailable: true
+      size: 100
+      _source: ["@timestamp", "action_id", "error"]
+      query:
+        bool:
+          filter:
+            - terms: { action_id: "${{ steps.osquery_windows.output.data.queries | map: 'action_id' }}" }
+            - exists: { field: "error" }
+
+  # -------------------------------------------------------------------
+  # 4. Un fichier de preuve par question
+  # -------------------------------------------------------------------
+  - name: preserver_questions
+    type: foreach
+    foreach: "${{ steps.osquery_windows.output.data.queries }}"
+    iteration-on-failure:
+      continue: true
+    steps:
+      - name: question
+        type: data.set
+        with:
+          q_nom: "{{ foreach.item.id }}"
+          q_texte: "{% for q in consts.questions %}{% assign c = q | split: '¦' %}{% if c[0] == foreach.item.id %}{{ c[1] }}{% endif %}{% endfor %}"
+          q_etat: "{% assign etat = 'pas de réponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.action_id == foreach.item.action_id %}{% if requete.failed > 0 %}{% assign etat = 'requête en échec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{{ etat }}"
+          q_total: "0"
+
+      - name: lire_reponses
+        type: elasticsearch.search
+        on-failure:
+          continue: true
+        with:
+          index: "{{ consts.index_osquery }}"
+          size: "${{ consts.lignes_max }}"
+          track_total_hits: true
+          query:
+            bool:
+              filter:
+                - term: { action_id: "{{ foreach.item.action_id }}" }
+
+      - name: compter
+        type: data.set
+        with:
+          q_total: "{% if steps.lire_reponses.error %}illisible{% else %}{{ steps.lire_reponses.output.hits.total.value | default: 0 }}{% endif %}"
+          q_depot: "{% if steps.lire_reponses.error %}non{% elsif steps.lire_reponses.output.hits.total.value > 0 %}oui{% else %}non{% endif %}"
+          q_voir: "{% assign n = 0 %}{% unless steps.lire_reponses.error %}{% for doc in steps.lire_reponses.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign n = n | plus: 1 %}{% endif %}{% endfor %}{% endunless %}{{ n }}"
+
+      - name: a_examiner
+        type: data.set
+        with:
+          q_a_voir: "{% if variables.q_voir == 0 or variables.q_voir == '0' %}non{% else %}oui{% endif %}"
+
+      - name: deposer_question
+        type: http
+        if: "variables.q_depot : oui"
+        connector-id: "connecteur-preuves"
+        timeout: 120s
+        on-failure:
+          retry:
+            max-attempts: 3
+            delay: 5s
+          continue: true
+        with:
+          path: "/"
+          method: POST
+          headers:
+            Content-Type: application/json
+          body:
+            case_id: "{{ variables.depot_case }}"
+            racine: "{{ variables.depot_racine }}"
+            dossier: "{{ variables.depot_racine }}/1_lecture"
+            nom: "{{ variables.q_nom }}.json"
+            workflow: "{{ workflow.name }}"
+            version: "{{ consts.version }}"
+            execution_id: "{{ execution.id }}"
+            commande: "${{ foreach.item.query }}"
+            requete:
+              outil: "osquery, via Elastic Agent"
+              agent_id: "{{ variables.agent_id }}"
+              action_id: "{{ foreach.item.action_id }}"
+              autorise_par: "{{ variables.approbateur }}"
+            contenu: "${{ steps.lire_reponses.output }}"
+
+      - name: noter_question
+        type: data.set
+        with:
+          preuves: "{% assign rep = steps.deposer_question.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign attendu = '/' | append: variables.q_nom | append: '.json' %}{{ variables.preuves }}{{ variables.q_nom }}¦{{ variables.q_total }}¦{% if variables.q_total == 'illisible' %}0{% else %}{{ steps.lire_reponses.output.hits.hits | size }}{% endif %}¦{% if variables.q_total == 'illisible' %}ECHEC : réponse illisible{% elsif variables.q_depot == 'oui' %}{% if rep.chemin contains attendu %}{{ rep.sha256 }}{% else %}ECHEC : dépôt SMB{% endif %}{% elsif variables.q_etat == 'ok' %}VIDE{% else %}NON CONCLUANT{% endif %}¦{{ variables.q_voir }}¦{{ variables.q_texte }}¦{% if variables.q_etat != 'ok' %}{{ variables.q_etat }}{% for e in steps.r_erreurs.output.hits.hits %}{% if e._source.action_id == foreach.item.action_id %} ({{ e._source.error | strip_newlines | replace: '|', ' ' | replace: '¦', ' ' | replace: '§', ' ' | truncate: 140 }}){% break %}{% endif %}{% endfor %}{% endif %}§"
+
+      # Au plus 6 lignes à examiner par question : le reste est dans la preuve
+      - name: noter_details
+        type: data.set
+        if: "variables.q_a_voir : oui"
+        with:
+          details: "{{ variables.details }}§T¦{{ variables.q_texte }} ({{ variables.q_voir }})§{% assign n = 0 %}{% for doc in steps.lire_reponses.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' and n < 6 %}{% assign n = n | plus: 1 %}L¦{{ doc._source.osquery.resume | strip_newlines | replace: '|', '│' | replace: '`', ' ' | replace: '¦', ' ' | replace: '§', ' ' | truncate: 220 }}§{% endif %}{% endfor %}"
+
+  # Journaux .evtx complets : Elastic Defend les met dans un zip, rangé par morceaux dans Elasticsearch.
+  # Chaque morceau est déposé tel quel. Pour retrouver le zip : cat Security.evtx.zip.??? > Security.zip
+  - name: copier_journaux
+    type: foreach
+    if: "variables.veut_bruts : oui"
+    foreach: "${{ consts.journaux_bruts }}"
+    iteration-on-failure:
+      continue: true
+    steps:
+      - name: journal
+        type: data.set
+        with:
+          j_nom: "{% assign antislash = '\\\\' %}{{ foreach.item | split: antislash | last | replace: '%4', '-' }}"
+          j_fini: "non"
+          j_deposes: "0"
+          j_erreur: ""
+
+      - name: demander_journal
+        type: kibana.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: /api/endpoint/action/get_file
+          headers:
+            kbn-xsrf: "true"
+          body:
+            agent_type: endpoint
+            endpoint_ids: ["{{ variables.agent_id }}"]
+            comment: "{{ variables.depot_case }} : {{ variables.j_nom }}, autorisé par {{ variables.approbateur }}"
+            parameters:
+              path: "${{ foreach.item }}"
+
+      - name: journal_action
+        type: data.set
+        with:
+          j_action: "{{ steps.demander_journal.output.data.id | default: 'aucune' }}"
+          j_fini: "{% if steps.demander_journal.output.data.id %}non{% else %}refusé{% endif %}"
+          j_erreur: "{% unless steps.demander_journal.output.data.id %}{{ steps.demander_journal.error.message | default: 'pas de réponse' | strip_newlines | replace: '|', ' ' | replace: '¦', ' ' | replace: '§', ' ' | truncate: 160 }}{% endunless %}"
+
+      - name: attendre_journal
+        type: while
+        if: "variables.j_fini : non"
+        condition: "variables.j_fini : non"
+        max-iterations:
+          limit: 30
+          on-limit: continue
+        steps:
+          - name: pause_journal
+            type: wait
+            with:
+              duration: 10s
+          - name: etat_journal
+            type: kibana.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/api/endpoint/action/{{ variables.j_action }}"
+          - name: maj_journal
+            type: data.set
+            with:
+              j_fini: "{% assign d = steps.etat_journal.output.data %}{% if d.id == variables.j_action and d.isCompleted == true %}{% if d.wasSuccessful == true %}oui{% else %}échec{% endif %}{% else %}non{% endif %}"
+
+      - name: liste_morceaux
+        type: elasticsearch.search
+        if: "variables.j_fini : oui"
+        on-failure:
+          continue: true
+        with:
+          index: ".fleet-fileds-fromhost-data-endpoint"
+          size: 100
+          track_total_hits: true
+          _source: ["sha2", "last"]
+          query:
+            term:
+              bid: "{{ variables.j_action }}.{{ variables.agent_id }}"
+
+      - name: deposer_morceaux
+        type: foreach
+        if: "variables.j_fini : oui and steps.liste_morceaux.output.hits.total.value > 0"
+        foreach: "${{ steps.liste_morceaux.output.hits.hits }}"
+        iteration-on-failure:
+          continue: true
+        steps:
+          - name: morceau
+            type: data.set
+            with:
+              m_numero: "{{ foreach.item._id | split: '.' | last | prepend: '000' | slice: -3, 3 }}"
+              m_sha: "{{ foreach.item._source.sha2 }}"
+
+          - name: lire_morceau
+            type: elasticsearch.search
+            with:
+              index: ".fleet-fileds-fromhost-data-endpoint"
+              size: 1
+              query:
+                ids:
+                  values: ["{{ foreach.item._id }}"]
+
+          - name: deposer_morceau
+            type: http
+            connector-id: "connecteur-preuves"
+            timeout: 120s
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              path: "/"
+              method: POST
+              headers:
+                Content-Type: application/json
+              body:
+                case_id: "{{ variables.depot_case }}"
+                racine: "{{ variables.depot_racine }}"
+                dossier: "{{ variables.depot_racine }}/2_fichiers_copies"
+                nom: "{{ variables.j_nom }}.zip.{{ variables.m_numero }}"
+                workflow: "{{ workflow.name }}"
+                version: "{{ consts.version }}"
+                execution_id: "{{ execution.id }}"
+                commande: "Elastic Defend get-file : {{ variables.j_nom }}, morceau {{ variables.m_numero }}"
+                requete:
+                  action_id: "{{ variables.j_action }}"
+                  agent_id: "{{ variables.agent_id }}"
+                  autorise_par: "{{ variables.approbateur }}"
+                contenu_base64: "${{ steps.lire_morceau.output.hits.hits[0]._source.data }}"
+
+          - name: noter_morceau
+            type: data.set
+            with:
+              j_deposes: "{% assign rep = steps.deposer_morceau.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign fin = '.zip.' | append: variables.m_numero %}{% if rep.chemin contains fin and rep.chemin contains variables.j_nom and rep.sha256 == variables.m_sha %}{{ variables.j_deposes | plus: 1 }}{% else %}{{ variables.j_deposes }}{% endif %}"
+
+      - name: noter_journal
+        type: data.set
+        with:
+          preuves: "{% assign sorties = steps.etat_journal.output.data.outputs %}{% assign contenu = sorties[variables.agent_id].content.contents[0] %}{% assign total = 0 %}{% if variables.j_fini == 'oui' %}{% assign total = steps.liste_morceaux.output.hits.total.value | default: 0 %}{% endif %}{% assign poses = variables.j_deposes | plus: 0 %}{{ variables.preuves }}{{ variables.j_nom }}¦{{ total }} morceau(x)¦{{ poses }} morceau(x)¦{% if variables.j_fini == 'oui' and total > 0 and total == poses %}{{ contenu.sha256 | default: 'copié, empreinte non fournie' }}{% elsif variables.j_fini == 'refusé' %}ECHEC : refusé par Kibana ({{ variables.j_erreur }}){% elsif variables.j_fini == 'échec' %}ECHEC : le poste n'a pas pu copier le fichier{% elsif variables.j_fini == 'non' %}ECHEC : pas fini après 5 min{% elsif total == 0 %}ECHEC : copié dans Elastic, mais morceaux illisibles{% else %}ECHEC : dépôt SMB incomplet{% endif %}§"
+
+  # -------------------------------------------------------------------
+  # 5. Manifeste et résultat dans le Case
+  # -------------------------------------------------------------------
+  - name: deposer_manifeste
+    type: http
+    connector-id: "connecteur-preuves"
+    timeout: 120s
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+      continue: true
+    with:
+      path: "/"
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        case_id: "{{ variables.depot_case }}"
+        racine: "{{ variables.depot_racine }}"
+        dossier: "{{ variables.depot_racine }}"
+        nom: "manifeste.json"
+        workflow: "{{ workflow.name }}"
+        version: "{{ consts.version }}"
+        execution_id: "{{ execution.id }}"
+        commande: "Manifeste de la collecte exfiltration sur {{ variables.hote_court }}"
+        contenu:
+          case_kibana: "{{ inputs.case_id }}"
+          scenario: "exfiltration"
+          poste: "{{ variables.hote_court }}"
+          agent_id: "{{ variables.agent_id }}"
+          motif: "{{ inputs.motif }}"
+          qualification: "{{ variables.verdict }}"
+          justification: "{{ variables.justification }}"
+          autorise_par: "{{ variables.approbateur }}"
+          autorise_le: "{{ variables.decide_le }}"
+          debut_collecte: "{{ variables.debut_collecte }}"
+          fin_collecte: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
+          periode_jours: "{{ variables.jours }}"
+          osquery_complet: "{{ variables.osquery_fini }}"
+          journaux_evtx_complets: "{{ variables.veut_bruts }}"
+          reconstituer_un_journal: "cat NOM.zip.??? > NOM.zip, mot de passe elastic ; le SHA-256 ci-dessous est celui du .evtx d'origine"
+          format_des_lignes: "preuve¦lignes trouvées¦lignes copiées¦SHA-256 ou état¦lignes à examiner¦question¦erreur"
+          preuves: "${{ variables.preuves | split: '§' }}"
+          statut_des_requetes: "${{ steps.statut_osquery.output }}"
+          erreurs: "${{ steps.r_erreurs.output }}"
+
+  - name: resultat
+    type: cases.addComment
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        {% assign lignes = variables.preuves | split: '§' %}{% assign rep = steps.deposer_manifeste.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign dec = steps.deposer_decision.output %}{% if dec.data %}{% assign dec = dec.data %}{% endif %}## Résultat de la collecte exfiltration : `{{ variables.hote_court }}`
+        **Des données ont-elles été préparées puis envoyées hors du poste, et par quel moyen ?**
+
+        {% if variables.osquery_fini == 'non' %}**Incomplet** : toutes les réponses ne sont pas arrivées dans le délai. {% endif %}{% if variables.preuves contains 'ECHEC' or rep.sha256 == blank or dec.sha256 == blank %}**ATTENTION : au moins un dépôt a échoué**, voir le tableau.{% else %}**Dépôts réussis : fichiers relus sur le partage SMB et identiques.**{% endif %}
+
+        | Question | Lignes | À examiner | SHA-256 |
+        |---|---|---|---|
+        {% for ligne in lignes %}{% assign c = ligne | split: '¦' %}{% if c[0] != blank %}| {{ c[5] | default: c[0] }} | {{ c[1] }}{% if c[1] != c[2] %} **({{ c[2] }} copiées)**{% endif %} | {% if c[4] == blank or c[4] == '0' %}-{% else %}**{{ c[4] }}**{% endif %} | {% if c[3] == 'VIDE' %}aucun résultat, pas de fichier{% elsif c[3] contains 'ECHEC' %}**{{ c[3] }}**{% elsif c[3] == 'NON CONCLUANT' %}**non concluant** : {{ c[6] }}{% else %}`{{ c[3] }}`{% endif %} |
+        {% endif %}{% endfor %}| Décision | - | - | {% if dec.sha256 %}`{{ dec.sha256 }}`{% else %}**ÉCHEC**{% endif %} |
+        | Manifeste | - | - | {% if rep.sha256 %}`{{ rep.sha256 }}`{% else %}**ÉCHEC**{% endif %} |
+
+        {% if variables.details != blank %}### À examiner
+        « À examiner » n'est **pas une preuve d'attaque**. 6 lignes au plus par question, le reste est dans la preuve. Heures en UTC.
+        {% assign dl = variables.details | split: '§' %}{% for ligne in dl %}{% assign c = ligne | split: '¦' %}{% if c[0] == 'T' %}
+        **{{ c[1] }}**
+
+        {% elsif c[0] == 'L' %}- `{{ c[1] }}`
+        {% endif %}{% endfor %}{% else %}Aucune ligne à examiner. Cela ne veut pas dire qu'il ne s'est rien passé : comparer avec les recherches du SIEM.
+        {% endif %}
+        Dossier : `prod/{{ variables.depot_case }}/{{ variables.depot_racine }}/`. Réponses du poste dans `1_lecture/`, journaux complets dans `2_fichiers_copies/`, empreintes et chain of custody dans `integrite/`. [Exécution]({{ variables.lien }})
+
+  - name: sortie
+    type: workflow.output
+    with:
+      statut: "{% if variables.osquery_fini == 'oui' %}terminee{% else %}incomplete{% endif %}"

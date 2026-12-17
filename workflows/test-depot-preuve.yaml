@@ -1,0 +1,28 @@
+name: test-depot-preuve
+description: Verifie le depot Elastic vers Python vers SMB
+enabled: true
+triggers:
+  - type: manual
+steps:
+  - name: deposer_preuve
+    type: http
+    connector-id: "connecteur-preuves"
+    timeout: 120s
+    with:
+      path: "/"
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        case_id: "CASE-ELASTIC"
+        dossier: "identification"
+        nom: "test-elastic.json"
+        workflow: "{{ workflow.name }}"
+        execution_id: "{{ execution.id }}"
+        commande: "test manuel depuis Elastic"
+        contenu:
+          message: "bonjour depuis Elastic"
+  - name: afficher
+    type: console
+    with:
+      message: "{{ steps.deposer_preuve.output | json }}"

@@ -1,0 +1,6 @@
+sudo cat /etc/connecteur-preuves/http.cred
+/etc/connecteur-preuves/serveur.crt
+elastic-workflow
+connecteur-preuves
+https://10.204.2.21:8443
+/app/management/insightsAndAlerting/triggersActionsConnectors/connectors

@@ -1,0 +1,521 @@
+
+name: collecte-legere
+description: "Kit forensic - collecte légère : état du poste par osquery et copie du seul fichier suspect, après validation humaine."
+enabled: true
+tags: [forensic, kit, collecte]
+version: "1"
+
+triggers:
+  - type: manual
+    inputs:
+      - name: case_id
+        type: string
+        required: true
+        description: "Case qui reçoit le résultat"
+      - name: hote
+        type: string
+        required: true
+        description: "Nom du poste"
+      - name: fichier
+        type: string
+        required: false
+        default: ""
+        description: "Chemin complet du fichier suspect (facultatif, sans joker)"
+      - name: motif
+        type: string
+        required: true
+        description: "Question d'investigation justifiant la collecte (consignée)"
+      - name: automatique
+        type: string
+        required: false
+        default: "non"
+        description: "« oui » = lancée par l'investigation : lecture osquery seulement, aucune copie de fichier"
+
+consts:
+  index_osquery: "logs-osquery_manager.result-*"
+  recepteur_url: "http://10.0.0.112:8080"     # récepteur de preuves : copie locale verrouillée + copie SMB (WORM)
+  postes_exclus: "siem-dc"       # séparés par des virgules : jamais de collecte sur ces machines
+
+outputs:
+  - name: statut
+    type: string
+
+settings:
+  timeout: 73h      # 72 h pour la validation + la collecte
+
+steps:
+  # -------------------------------------------------------------------
+  # 1. Cible : un seul poste, agent en ligne
+  # -------------------------------------------------------------------
+  - name: cible
+    type: data.set
+    with:
+      hote_court: "{{ inputs.hote | downcase | strip | split: '.' | first }}"
+      chemin_sql: >-
+        {{- inputs.fichier | strip | replace: "'", "''" -}}
+      a_fichier: "{% if inputs.fichier != blank %}oui{% else %}non{% endif %}"
+      joker: "{% if inputs.fichier contains '*' or inputs.fichier contains '?' %}oui{% else %}non{% endif %}"
+      osquery_fini: "non"
+      fichier_fini: "non"
+
+  - name: exclusion
+    type: data.set
+    with:
+      exclu: "{% assign liste = consts.postes_exclus | downcase | split: ',' %}{% assign x = 'non' %}{% for p in liste %}{% assign q = p | strip %}{% if q == variables.hote_court %}{% assign x = 'oui' %}{% endif %}{% endfor %}{{ x }}"
+
+  - name: poste_exclu
+    type: workflow.fail
+    if: "variables.exclu : oui"
+    with:
+      message: "{{ variables.hote_court }} est dans la liste des postes exclus : collecte interdite"
+      reason: poste_exclu
+
+  # get-file accepte les jokers : un « * » ramasserait un dossier entier
+  - name: joker_refuse
+    type: workflow.fail
+    if: "variables.joker : oui"
+    with:
+      message: "Le chemin du fichier contient un joker : donner le chemin exact d'un seul fichier"
+      reason: joker_refuse
+
+  - name: agent_fleet
+    type: kibana.request
+    with:
+      method: GET
+      path: /api/fleet/agents
+      query:
+        perPage: 5
+        kuery: 'local_metadata.host.hostname : "{{ variables.hote_court }}"'
+
+  - name: agent_choisi
+    type: data.set
+    with:
+      agent_id: "{% for ag in steps.agent_fleet.output.items %}{% if ag.status == 'online' %}{{ ag.id }}{% break %}{% endif %}{% endfor %}"
+
+  - name: agent_flag
+    type: data.set
+    with:
+      systeme: "{% for ag in steps.agent_fleet.output.items %}{% if ag.status == 'online' %}{% assign f = ag.local_metadata.os.family | append: ' ' | append: ag.local_metadata.os.platform | downcase %}{% if f contains 'windows' %}windows{% elsif f contains 'darwin' %}autre{% else %}linux{% endif %}{% break %}{% endif %}{% endfor %}"
+      a_agent: "{% if variables.agent_id != blank %}oui{% else %}non{% endif %}"
+
+  - name: agent_absent
+    type: workflow.fail
+    if: "variables.a_agent : non"
+    with:
+      message: "Aucun agent Elastic en ligne pour {{ inputs.hote }}"
+      reason: agent_hors_ligne
+
+  - name: systeme_non_gere
+    type: workflow.fail
+    if: "variables.systeme : autre"
+    with:
+      message: "Système non pris en charge : collecte prévue pour Windows et Linux"
+      reason: systeme_non_gere
+
+  # -------------------------------------------------------------------
+  # 2. Validation humaine
+  # -------------------------------------------------------------------
+  - name: validation
+    type: waitForInput
+    if: "not inputs.automatique : oui"
+    timeout: 72h
+    with:
+      message: |
+        ## Collecte légère à valider
+        | | |
+        |---|---|
+        | Poste | **{{ inputs.hote }}** ({{ variables.systeme }}, agent {{ variables.agent_id }}) |
+        | Fichier suspect | {{ inputs.fichier | default: 'aucun' }} |
+        | Case | {{ inputs.case_id }} |
+        | Motif | {{ inputs.motif }} |
+
+        **Collecté** : programmes en cours, connexions réseau, démarrage automatique, tâches, services, sessions ouvertes, fichier hosts{% if variables.systeme == 'windows' %}, noms du cache DNS, persistance WMI, Winlogon et Lsa, administrateurs locaux, supports USB déjà branchés, état de l'antivirus{% else %}, clés SSH autorisées et règles sudoers{% endif %}{% if variables.a_fichier == 'oui' %}, et une copie du fichier suspect s'il est présent{% endif %}.
+
+        **Non collecté** : documents, mails, historique de navigation, registre complet, mots de passe.
+
+        **Impact** : requêtes de lecture, aucun script déposé. Les agents laissent quand même quelques traces (journaux, mémoire, fichiers de travail de l'agent).
+      schema:
+        type: object
+        properties:
+          approuve:
+            type: boolean
+            title: "J'autorise cette collecte"
+          justification:
+            type: string
+            title: "Justification (consignée dans le Case)"
+        required: ["approuve", "justification"]
+
+  - name: decision
+    type: data.set
+    with:
+      approuve: "{% if inputs.automatique == 'oui' %}oui{% endif %}{% assign r = steps.validation.output.response | default: steps.validation.output %}{% if r.approuve == true or r.approuve == 'true' %}oui{% elsif inputs.automatique != 'oui' %}non{% endif %}"
+      justification: "{% if inputs.automatique == 'oui' %}lecture seule, préautorisée en cas de gravité critique{% else %}{% assign r = steps.validation.output.response | default: steps.validation.output %}{{ r.justification | default: '-' }}{% endif %}"
+      approbateur: "{% if inputs.automatique == 'oui' %}règle automatique (interrupteur volatile_auto){% else %}{{ steps.validation.output.respondedBy | default: execution.executedBy | default: 'inconnu' }}{% endif %}"
+
+  - name: consigner_decision
+    type: cases.addComment
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        ## Collecte légère sur `{{ inputs.hote }}` : {% if variables.approuve == 'oui' %}{% if inputs.automatique == 'oui' %}lecture automatique{% else %}autorisée{% endif %}{% else %}refusée{% endif %}
+        - Décision : {{ variables.approbateur }}, le {{ 'now' | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}
+        - Justification : {{ variables.justification }}
+        - Motif : {{ inputs.motif }}
+
+  - name: sortie_refus
+    type: workflow.output
+    if: "variables.approuve : non"
+    with:
+      statut: refusee
+
+  # -------------------------------------------------------------------
+  # 3. osquery : lecture seule, une seule cible. Le plus volatil d'abord (RFC 3227).
+  # -------------------------------------------------------------------
+  - name: osquery_windows
+    type: kibana.request
+    if: "variables.systeme : windows"
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: /api/osquery/live_queries
+      headers:
+        kbn-xsrf: "true"
+      body:
+        agent_ids: ["{{ variables.agent_id }}"]
+        case_ids: ["{{ inputs.case_id }}"]
+        queries:
+          - id: connexions
+            query: "SELECT DISTINCT p.name, p.path, s.remote_address, s.remote_port, s.state FROM process_open_sockets s LEFT JOIN processes p USING (pid) WHERE s.remote_address NOT IN ('', '0', '0.0.0.0', '127.0.0.1', '::', '::1');"
+          - id: processus
+            query: "SELECT pid, parent, name, path, cmdline, datetime(start_time, 'unixepoch') AS demarre_utc FROM processes;"
+          # logged_in_users est parfois vide sous Windows : un explorer.exe en cours prouve qu'un bureau est ouvert
+          - id: sessions
+            query: "SELECT user, type, host, datetime(time, 'unixepoch') AS depuis_utc FROM logged_in_users UNION ALL SELECT coalesce(u.username, 'uid ' || p.uid) AS user, 'bureau ouvert' AS type, '' AS host, datetime(p.start_time, 'unixepoch') AS depuis_utc FROM processes p LEFT JOIN users u ON u.uid = p.uid WHERE lower(p.name) = 'explorer.exe';"
+          - id: demarrage
+            query: "SELECT name, path, source, username FROM startup_items;"
+          # un dossier \Microsoft\ ne prouve rien : on garde aussi ces tâches si elles lancent quelque chose d'inhabituel
+          - id: taches
+            query: "SELECT name, action, path, enabled FROM scheduled_tasks WHERE path NOT LIKE '\\Microsoft\\%' OR lower(action) LIKE '%\\users\\%' OR lower(action) LIKE '%\\temp\\%' OR lower(action) LIKE '%\\programdata\\%' OR lower(action) LIKE '%powershell%' OR lower(action) LIKE '%cmd.exe%' OR lower(action) LIKE '%script.exe%' OR lower(action) LIKE '%mshta%';"
+          - id: services
+            query: "SELECT name, path, start_type, status, user_account FROM services WHERE lower(path) NOT LIKE '%:\\windows\\%' AND path <> '';"
+          # le cache DNS s'efface en quelques minutes : le plus volatil après les connexions
+          - id: dns
+            query: "SELECT DISTINCT name, type FROM dns_cache WHERE name NOT LIKE '%.arpa' LIMIT 300;"
+          - id: hosts
+            query: "SELECT address, hostnames FROM etc_hosts;"
+          # persistance que ni les tâches, ni les services, ni le démarrage ne montrent
+          - id: cachee
+            query: "SELECT 'WMI' AS genre, name, coalesce(command_line_template, '') || ' ' || coalesce(executable_path, '') AS valeur FROM wmi_cli_event_consumers UNION ALL SELECT 'WMI' AS genre, name, coalesce(script_file_name, '') || ' ' || coalesce(substr(script_text, 1, 300), '') AS valeur FROM wmi_script_event_consumers UNION ALL SELECT 'Winlogon' AS genre, name, data AS valeur FROM registry WHERE key = 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' AND name IN ('Shell', 'Userinit') UNION ALL SELECT 'Lsa' AS genre, name, data AS valeur FROM registry WHERE key = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa' AND name IN ('Authentication Packages', 'Security Packages', 'Notification Packages');"
+          - id: administrateurs
+            query: "SELECT u.username, u.type FROM user_groups ug JOIN users u ON u.uid = ug.uid WHERE ug.gid = 544;"
+          - id: usb
+            query: "SELECT name, datetime(mtime, 'unixepoch') AS modifie_utc FROM registry WHERE key = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\USBSTOR';"
+          - id: antivirus
+            query: "SELECT name, state, signatures_up_to_date FROM windows_security_products WHERE type = 'Antivirus';"
+          - id: fichier
+            query: "SELECT f.path, f.size, datetime(f.btime, 'unixepoch') AS cree_utc, datetime(f.mtime, 'unixepoch') AS modifie_utc, h.sha256 FROM file f JOIN hash h USING (path) WHERE f.path = '{{ variables.chemin_sql }}';"
+
+  - name: osquery_linux
+    type: kibana.request
+    if: "variables.systeme : linux"
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: /api/osquery/live_queries
+      headers:
+        kbn-xsrf: "true"
+      body:
+        agent_ids: ["{{ variables.agent_id }}"]
+        case_ids: ["{{ inputs.case_id }}"]
+        queries:
+          - id: connexions
+            query: "SELECT DISTINCT p.name, p.path, s.remote_address, s.remote_port, s.state FROM process_open_sockets s LEFT JOIN processes p USING (pid) WHERE s.remote_address NOT IN ('', '0', '0.0.0.0', '127.0.0.1', '::', '::1');"
+          - id: processus
+            query: "SELECT pid, parent, name, path, cmdline, datetime(start_time, 'unixepoch') AS demarre_utc FROM processes;"
+          - id: sessions
+            query: "SELECT user, type, host, datetime(time, 'unixepoch') AS depuis_utc FROM logged_in_users;"
+          - id: demarrage
+            query: "SELECT name, path, source, username FROM startup_items;"
+          - id: taches
+            query: "SELECT path AS name, command AS action FROM crontab;"
+          - id: services
+            query: "SELECT id AS name, fragment_path AS path, active_state AS status FROM systemd_units WHERE id LIKE '%.service' AND fragment_path <> '' AND fragment_path NOT LIKE '/usr/lib/%' AND fragment_path NOT LIKE '/lib/%' AND fragment_path NOT LIKE '/run/%';"
+          - id: hosts
+            query: "SELECT address, hostnames FROM etc_hosts;"
+          - id: cachee
+            query: "SELECT 'Clé SSH' AS genre, u.username AS name, k.key_file || ' ' || k.comment AS valeur FROM users u CROSS JOIN authorized_keys k USING (uid) UNION ALL SELECT 'sudoers' AS genre, header AS name, rule_details AS valeur FROM sudoers WHERE header NOT IN ('Defaults', 'root', '%sudo', '%admin', '%wheel');"
+          - id: fichier
+            query: "SELECT f.path, f.size, datetime(f.btime, 'unixepoch') AS cree_utc, datetime(f.mtime, 'unixepoch') AS modifie_utc, h.sha256 FROM file f JOIN hash h USING (path) WHERE f.path = '{{ variables.chemin_sql }}';"
+
+  - name: osquery_demande
+    type: data.set
+    with:
+      demande: "${{ steps.osquery_windows.output.data | default: steps.osquery_linux.output.data }}"
+
+  - name: osquery_ids
+    type: data.set
+    with:
+      osquery_id: "{{ variables.demande.action_id }}"
+      a_osquery: "{% if variables.demande.action_id != blank %}oui{% else %}non{% endif %}"
+
+  - name: attendre_osquery
+    type: while
+    condition: "variables.a_osquery : oui and not variables.osquery_fini : oui"
+    max-iterations:
+      limit: 24                   # 24 x 10 s = 4 min
+      on-limit: continue
+    steps:
+      - name: pause_osquery
+        type: wait
+        if: "variables.a_osquery : oui"
+        with:
+          duration: 10s
+      - name: statut_osquery
+        type: kibana.request
+        if: "variables.a_osquery : oui"
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/api/osquery/live_queries/{{ variables.osquery_id }}"
+          headers:
+            kbn-xsrf: "true"
+      - name: maj_osquery
+        type: data.set
+        with:
+          osquery_fini: "{% if steps.statut_osquery.output.data.status == 'completed' %}oui{% else %}non{% endif %}"
+
+  - name: indexation
+    type: wait
+    if: "variables.a_osquery : oui"
+    with:
+      duration: 10s
+
+  - name: lire_osquery
+    type: elasticsearch.search
+    if: "variables.a_osquery : oui"
+    on-failure:
+      continue: true
+    with:
+      index: "{{ consts.index_osquery }}"
+      size: 2000
+      _source: ["action_id", "osquery"]
+      query:
+        bool:
+          filter:
+            - terms: { action_id: "${{ variables.demande.queries | map: 'action_id' }}" }
+
+  # -------------------------------------------------------------------
+  # 4. Copie du fichier suspect, seulement si osquery vient de le voir à ce chemin exact
+  # -------------------------------------------------------------------
+  - name: fichier_vu
+    type: data.set
+    with:
+      sha_osquery: "{% for q in variables.demande.queries %}{% if q.id == 'fichier' %}{% for h in steps.lire_osquery.output.hits.hits %}{% if h._source.action_id == q.action_id %}{{ h._source.osquery.sha256 }}{% break %}{% endif %}{% endfor %}{% endif %}{% endfor %}"
+
+  - name: fichier_flag
+    type: data.set
+    with:
+      a_copier: "{% if inputs.automatique != 'oui' and variables.a_fichier == 'oui' and variables.sha_osquery != blank %}oui{% else %}non{% endif %}"
+
+  - name: copier_fichier
+    type: kibana.request
+    if: "variables.a_copier : oui"
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: /api/endpoint/action/get_file
+      headers:
+        kbn-xsrf: "true"
+      body:
+        agent_type: endpoint
+        endpoint_ids: ["{{ variables.agent_id }}"]
+        case_ids: ["{{ inputs.case_id }}"]
+        comment: "Kit forensic - collecte légère autorisée par {{ variables.approbateur }}"
+        parameters:
+          path: "{{ inputs.fichier | strip }}"
+
+  - name: copie_id
+    type: data.set
+    with:
+      copie_id: "{{ steps.copier_fichier.output.data.id }}"
+      a_copie: "{% if variables.a_copier == 'oui' and steps.copier_fichier.output.data.id != blank %}oui{% else %}non{% endif %}"
+
+  - name: attendre_copie
+    type: while
+    condition: "variables.a_copie : oui and not variables.fichier_fini : oui"
+    max-iterations:
+      limit: 30                   # 30 x 10 s = 5 min
+      on-limit: continue
+    steps:
+      - name: pause_copie
+        type: wait
+        if: "variables.a_copie : oui"
+        with:
+          duration: 10s
+      - name: statut_copie
+        type: kibana.request
+        if: "variables.a_copie : oui"
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.copie_id }}"
+          headers:
+            kbn-xsrf: "true"
+      - name: maj_copie
+        type: data.set
+        with:
+          fichier_fini: "{% assign f = steps.statut_copie.output.data.isCompleted | append: '' %}{% if f == 'true' %}oui{% else %}non{% endif %}"
+
+  # L'empreinte vue par osquery et celle de la copie viennent de deux agents différents : leur égalité prouve la fidélité de la copie
+  - name: copie_empreinte
+    type: data.set
+    with:
+      sha_copie: "{% for o in steps.statut_copie.output.data.outputs %}{% for f in o[1].content.contents %}{{ f.sha256 }}{% break %}{% endfor %}{% break %}{% endfor %}"
+
+  # -------------------------------------------------------------------
+  # 5. Rapport : seulement ce qui mérite un regard ; les résultats complets restent dans osquery
+  # -------------------------------------------------------------------
+  - name: rapport
+    type: cases.addComment
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        {% assign r = steps.lire_osquery.output.hits.hits -%}
+        {% for q in variables.demande.queries %}{% case q.id %}{% when 'connexions' %}{% assign i_con = q.action_id %}{% when 'processus' %}{% assign i_pro = q.action_id %}{% when 'sessions' %}{% assign i_ses = q.action_id %}{% when 'demarrage' %}{% assign i_dem = q.action_id %}{% when 'taches' %}{% assign i_tac = q.action_id %}{% when 'services' %}{% assign i_ser = q.action_id %}{% when 'fichier' %}{% assign i_fic = q.action_id %}{% when 'dns' %}{% assign i_dns = q.action_id %}{% when 'hosts' %}{% assign i_hos = q.action_id %}{% when 'cachee' %}{% assign i_cac = q.action_id %}{% when 'administrateurs' %}{% assign i_adm = q.action_id %}{% when 'usb' %}{% assign i_usb = q.action_id %}{% when 'antivirus' %}{% assign i_av = q.action_id %}{% endcase %}{% endfor -%}
+        ## Résultat de la collecte légère : `{{ inputs.hote }}`
+        {% if variables.a_osquery == 'non' %}**Non concluant** : osquery n'a pas accepté la demande.{% elsif variables.osquery_fini == 'non' %}**Incomplet** : toutes les réponses osquery ne sont pas arrivées dans le délai.{% else %}État du poste le {{ 'now' | date: '%d/%m/%Y %H:%M', 'Europe/Brussels' }}. Heures des tableaux en UTC.{% endif %}
+
+        ### Q1 - Programmes lancés depuis un dossier utilisateur ou temporaire
+        {% assign n = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% assign p = o.path | downcase %}{% if h._source.action_id == i_pro %}{% if p contains ':\\users\\' or p contains '\\windows\\temp\\' or p contains '/tmp/' or p contains '/dev/shm/' or p contains '/home/' %}{% assign n = n | plus: 1 %}{% if n <= 15 %}- `{{ o.path }}` (PID {{ o.pid }}, depuis {{ o.demarre_utc }})
+        {% endif %}{% endif %}{% endif %}{% endfor %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' %}Aucun.{% else %}Non concluant.{% endif %}{% else %}Total : {{ n }}. Certains logiciels légitimes s'installent aussi à cet endroit.{% endif %}
+
+        ### Q2 - Connexions vers l'extérieur
+        {% assign n = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_con and o.remote_address != '0' %}{% assign a = o.remote_address | split: '.' %}{% assign prive = false %}{% if a[0] == '10' or a[0] == '127' or o.remote_address contains '192.168.' or o.remote_address contains 'fe80' %}{% assign prive = true %}{% endif %}{% if a[0] == '172' %}{% assign b = a[1] | plus: 0 %}{% if b >= 16 and b <= 31 %}{% assign prive = true %}{% endif %}{% endif %}{% unless prive %}{% assign n = n | plus: 1 %}{% if n <= 20 %}- {{ o.remote_address }}:{{ o.remote_port }} par `{{ o.name | default: 'inconnu' }}` ({{ o.state }})
+        {% endif %}{% endunless %}{% endif %}{% endfor %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' %}Aucune à cet instant.{% else %}Non concluant.{% endif %}{% else %}Total : {{ n }}.{% endif %}
+
+        ### Q3 - Ce qui se relance tout seul
+        {% assign n = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_dem and o.name != 'desktop.ini' %}{% unless o.name contains 'StartupTNoti' %}{% assign n = n | plus: 1 %}{% if n <= 15 %}- Démarrage : {{ o.name }} -> `{{ o.path }}`
+        {% endif %}{% endunless %}{% endif %}{% endfor %}{% assign m = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_tac %}{% assign m = m | plus: 1 %}{% if m <= 25 %}- Tâche : {{ o.name }} -> `{{ o.action | strip }}`
+        {% endif %}{% endif %}{% endfor %}{% assign s = 0 %}{% assign sw = 0 %}{% assign sp = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_ser %}{% assign p = o.path | downcase | remove: '"' %}{% assign d1 = p | slice: 0, 12 %}{% assign d2 = p | slice: 0, 9 %}{% assign d3 = p | slice: 0, 15 %}{% assign d4 = p | slice: 0, 16 %}{% assign d5 = p | slice: 0, 45 %}{% if d1 == '\\systemroot\\' or d2 == 'system32\\' or d3 == '\\??\\c:\\windows\\' %}{% assign sw = sw | plus: 1 %}{% elsif d4 == 'c:\\program files' or d5 contains ':\\programdata\\microsoft\\windows defender' %}{% assign sp = sp | plus: 1 %}{% else %}{% assign s = s | plus: 1 %}{% if s <= 15 %}- **Service** : {{ o.name }} -> `{{ o.path }}` ({{ o.status }})
+        {% endif %}{% endif %}{% endif %}{% endfor %}
+        Total : {{ n }} élément(s) de démarrage, {{ m }} tâche(s) planifiée(s){% if variables.systeme == 'windows' %} (hors tâches Microsoft ordinaires){% endif %}, {{ s }} service(s) à un emplacement inhabituel.{% if variables.systeme == 'windows' %} Non listés, mais présents dans les résultats complets : {{ sw }} pilotes et services de Windows, {{ sp }} services de Program Files ou de Defender.{% endif %}
+
+        ### Q4 - Sessions ouvertes
+        {% assign n = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_ses and o.user != blank %}{% assign n = n | plus: 1 %}- {{ o.user }} ({{ o.type }}{% if o.host != blank %}, depuis {{ o.host }}{% endif %}), {{ o.depuis_utc }}
+        {% endif %}{% endfor %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' %}{% assign bur = '' %}{% for h in r %}{% assign o = h._source.osquery %}{% assign nom = o.name | downcase %}{% if h._source.action_id == i_pro and nom == 'explorer.exe' %}{% assign bur = o.demarre_utc %}{% endif %}{% endfor %}{% if bur != '' %}Non concluant : osquery ne liste aucune session, mais un bureau est ouvert depuis {{ bur }} (`explorer.exe`).{% else %}Aucune session renvoyée par osquery.{% endif %}{% else %}Non concluant.{% endif %}{% endif %}
+
+        ### Q5 - Fichier suspect
+        {% if variables.a_fichier == 'non' %}Aucun fichier demandé.{% elsif variables.sha_osquery == blank %}{% if variables.osquery_fini == 'oui' %}`{{ inputs.fichier }}` : non trouvé à ce chemin (supprimé, déplacé ou en quarantaine).{% else %}Non concluant.{% endif %}{% else %}`{{ inputs.fichier }}`
+        - SHA-256 sur le poste (osquery) : `{{ variables.sha_osquery }}`
+        - SHA-256 de la copie (Elastic Defend) : `{{ variables.sha_copie | default: 'non obtenue' }}`
+        - {% if variables.sha_copie == variables.sha_osquery %}**Copie fidèle** : les deux empreintes sont identiques.{% elsif inputs.automatique == 'oui' %}**Aucune copie** : en mode automatique, elle demande l'accord d'un analyste.{% elsif variables.sha_copie == blank %}**Copie non obtenue** : voir l'historique des actions de réponse.{% else %}**Empreintes différentes** : le fichier a changé entre les deux lectures, ou la copie est altérée.{% endif %}
+        - Copie à télécharger depuis l'historique des actions de réponse (zip protégé ; à ouvrir uniquement dans un environnement isolé){% endif %}
+
+        ### Q6 - DNS et fichier hosts
+        {% if variables.systeme == 'windows' %}{% assign n = 0 %}{% capture l %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_dns and o.name contains '.' %}{% assign n = n | plus: 1 %}{% if n <= 60 %}{% if n > 1 %}, {% endif %}`{{ o.name | strip_newlines | replace: '|', '│' | replace: '`', "'" }}`{% endif %}{% endif %}{% endfor %}{% endcapture %}{% if n > 0 %}| Noms dans le cache DNS | Liste{% if n > 60 %} (60 premiers){% endif %} |
+        |---|---|
+        | {{ n }} | {{ l }} |
+        {% endif %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' %}Cache DNS vide ou non lu.{% else %}Non concluant.{% endif %}{% endif %}{% endif %}
+
+        {% assign n = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_hos %}{% assign noms = o.hostnames | downcase %}{% assign normal = false %}{% if noms contains 'localhost' or noms contains 'ip6-' or o.address == '127.0.1.1' %}{% assign normal = true %}{% endif %}{% unless normal %}{% assign n = n | plus: 1 %}{% if n == 1 %}| Adresse forcée par le fichier hosts | Noms |
+        |---|---|
+        {% endif %}{% if n <= 20 %}| {{ o.address }} | `{{ o.hostnames | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+        {% endif %}{% endunless %}{% endif %}{% endfor %}{% if n > 20 %}
+        Liste limitée à 20 lignes sur {{ n }}.{% endif %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' %}Fichier hosts : aucune entrée ajoutée.{% else %}Non concluant.{% endif %}{% endif %}
+
+        ### Q7 - Persistance cachée
+        {% assign n = 0 %}{% assign lu = 0 %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_cac %}{% assign lu = lu | plus: 1 %}{% assign v = o.valeur | downcase | strip %}{% assign normal = false %}{% if o.genre == 'Winlogon' %}{% if v == 'explorer.exe' or v == 'c:\\windows\\system32\\userinit.exe,' %}{% assign normal = true %}{% endif %}{% elsif o.genre == 'Lsa' %}{% assign reste = v | replace: 'msv1_0', '' | replace: 'scecli', '' | replace: 'kerberos', '' | replace: 'schannel', '' | replace: 'wdigest', '' | replace: 'tspkg', '' | replace: 'pku2u', '' | replace: 'cloudap', '' | replace: 'rassfm', '' | replace: ',', '' | replace: '"', '' | strip %}{% if reste == blank %}{% assign normal = true %}{% endif %}{% endif %}{% unless normal %}{% assign n = n | plus: 1 %}{% if n == 1 %}| Genre | Nom | Valeur |
+        |---|---|---|
+        {% endif %}{% if n <= 20 %}| {{ o.genre }} | {{ o.name | strip_newlines | replace: '|', '│' | replace: '`', "'" }} | `{{ o.valeur | truncate: 300 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+        {% endif %}{% endunless %}{% endif %}{% endfor %}{% if n > 20 %}
+        Liste limitée à 20 lignes sur {{ n }}.{% endif %}{% if n == 0 %}{% if variables.osquery_fini == 'oui' and lu > 0 %}Rien d'inhabituel.{% elsif variables.osquery_fini == 'oui' and variables.systeme == 'linux' %}Aucune clé SSH, aucune règle sudoers ajoutée.{% else %}Non concluant : aucune réponse.{% endif %}{% endif %}
+
+        {% if variables.systeme == 'windows' %}### Q8 - Administrateurs, USB et antivirus
+        {% assign absent = 'non concluant' %}{% if variables.osquery_fini == 'oui' %}{% assign absent = 'aucune réponse' %}{% endif %}| Élément | Résultat |
+        |---|---|
+        {% assign n = 0 %}{% capture l %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_adm %}{% assign n = n | plus: 1 %}{% if n > 1 %}, {% endif %}{{ o.username }} ({{ o.type }}){% endif %}{% endfor %}{% endcapture %}{% if n == 0 %}{% assign l = absent %}{% endif %}| Administrateurs locaux | {{ l | strip_newlines | replace: '|', '│' | replace: '`', "'" }} |
+        {% assign n = 0 %}{% capture l %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_usb %}{% assign n = n | plus: 1 %}{% if n > 1 %}, {% endif %}{{ o.name }} ({{ o.modifie_utc }}){% endif %}{% endfor %}{% endcapture %}{% if n == 0 %}{% assign l = absent %}{% endif %}{% if n == 0 and variables.osquery_fini == 'oui' and lu > 0 %}{% assign l = 'aucun support connu' %}{% endif %}| Supports USB déjà branchés | {{ l | strip_newlines | replace: '|', '│' | replace: '`', "'" }} |
+        {% assign n = 0 %}{% capture l %}{% for h in r %}{% assign o = h._source.osquery %}{% if h._source.action_id == i_av %}{% assign n = n | plus: 1 %}{% if n > 1 %}, {% endif %}{{ o.name }} : {{ o.state }}, signatures {{ o.signatures_up_to_date | replace: '1', 'à jour' | replace: '0', 'anciennes' }}{% endif %}{% endfor %}{% endcapture %}{% if n == 0 %}{% assign l = absent %}{% endif %}| Antivirus | {{ l | strip_newlines | replace: '|', '│' | replace: '`', "'" }} |
+        {% endif %}
+
+        _Résultats complets : Osquery > Live queries, action `{{ variables.osquery_id | default: '-' }}`. Exécution : {{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions_
+
+  # -------------------------------------------------------------------
+  # 6. Préservation : peut-on prouver plus tard que ces résultats n'ont pas changé ?
+  # Envoyés : requêtes exactes, résultats bruts osquery, empreintes, décision, rapports du Case.
+  # Le fichier suspect n'est PAS envoyé : il reste dans Elastic, seule son empreinte part.
+  # -------------------------------------------------------------------
+  - name: lire_rapports
+    type: kibana.request
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/cases/{{ inputs.case_id }}/comments/_find?perPage=100&sortOrder=asc"
+
+  - name: preserver_preuves
+    type: http
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+      continue: true
+    with:
+      url: "{{ consts.recepteur_url }}/preuve"
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        case_id: "{{ inputs.case_id }}"
+        execution_id: "{{ execution.id }}"
+        execute_par: "{{ execution.executedBy }}"
+        workflow_id: "{{ workflow.id }}"
+        workflow_nom: "{{ workflow.name }}"
+        operation: endpoint
+        machine: "{{ variables.hote_court }}"
+        motif: "{{ inputs.motif }}"
+        methode: "osquery, {% if inputs.automatique == 'oui' %}lecture automatique préautorisée{% else %}autorisée par un humain{% endif %}"
+        approuve_par: "{{ variables.approbateur }}"
+        resultats:
+          etat_du_poste: "${{ steps.lire_osquery.output }}"
+          requetes: "${{ variables.demande }}"
+          decision:
+            approbateur: "{{ variables.approbateur }}"
+            justification: "{{ variables.justification }}"
+            systeme: "{{ variables.systeme }}"
+            agent_id: "{{ variables.agent_id }}"
+            osquery_complet: "{{ variables.osquery_fini }}"
+          fichier_suspect:
+            chemin: "{{ inputs.fichier }}"
+            sha256_osquery: "{{ variables.sha_osquery }}"
+            sha256_copie: "{{ variables.sha_copie }}"
+            action_id: "{{ variables.copie_id }}"
+          rapports_case: "${{ steps.lire_rapports.output }}"
+
+  - name: consigner_preuve
+    type: cases.addComment
+    with:
+      case_id: "{{ inputs.case_id }}"
+      comment: |
+        ## Préservation de la collecte légère : `{{ inputs.hote }}`
+        {% assign r = steps.preserver_preuves.output %}{% if r.data %}{% assign r = r.data %}{% endif %}{% if r.sha256 %}{% if r.smb_copie and r.smb_sha256_ok %}**Copie sur le partage SMB : oui, relue et identique**{% elsif r.smb_copie %}**ATTENTION : copie SMB présente mais non conforme** ({{ r.smb_erreur }}){% else %}**ÉCHEC de la copie SMB** ({{ r.smb_erreur | default: 'erreur inconnue' }}) : la preuve n'existe que sur le récepteur.{% endif %}
+
+        | Champ | Valeur |
+        |---|---|
+        | Fichier | `{{ r.fichier }}` |
+        | SHA-256 | `{{ r.sha256 }}` |
+        | Taille | {{ r.taille }} octets |
+        | Reçu (UTC) | {{ r.recu_utc }} |
+        | Copie locale verrouillée | {% if r.immuable %}oui{% else %}**non**{% endif %} |
+
+        Contenu : requêtes exactes, résultats osquery bruts, empreintes, décision et rapports du Case.{% assign tot = steps.lire_osquery.output.hits.total.value | plus: 0 %}{% if tot > 2000 %} **Incomplet** : {{ tot }} lignes osquery, 2000 envoyées.{% endif %}{% if steps.lire_osquery.error %} **Résultats osquery illisibles, donc absents du fichier.**{% endif %}{% if steps.lire_rapports.error %} **Rapports du Case illisibles, donc absents du fichier.**{% endif %}{% if variables.sha_copie != blank %} Le fichier suspect lui-même reste dans Elastic ; seule son empreinte est envoyée.{% endif %}{% else %}**ÉCHEC de l'envoi au récepteur** ({{ consts.recepteur_url }}) : cette collecte n'est PAS préservée hors d'Elastic. Vérifier le récepteur, puis déposer les résultats à la main depuis l'exécution.{% endif %}
+
+  - name: sortie
+    type: workflow.output
+    with:
+      statut: "{% if variables.osquery_fini == 'oui' %}terminee{% else %}incomplete{% endif %}"

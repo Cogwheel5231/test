@@ -1,1201 +1,545 @@
-name: collecte-malware
-description: "Kit forensic - scénario malware : 14 questions posées au poste par osquery, preuves hachées et copiées sur le SMB, après validation humaine."
+name: Investigation_Automatique_Incident_poc
+description: Lecture de l'incident Defender, Case, aiguillage vers les kits, enrichissement et synthèse
 enabled: true
-tags: [forensic, kit, collecte, malware]
-
-triggers:
-  - type: manual
-    inputs:
-      - name: case_id
-        type: string
-        required: true
-        description: "Case qui reçoit le résultat"
-      - name: hote
-        type: string
-        required: true
-        description: "Nom du poste Windows"
-      - name: fichier
-        type: string
-        required: false
-        default: ""
-        description: "Chemin complet du fichier suspect (facultatif, sans joker)"
-      - name: motif
-        type: string
-        required: true
-        description: "Question d'investigation justifiant la collecte (consignée)"
-      - name: jours
-        type: string
-        required: false
-        default: "14"
-        description: "Période de recherche en jours, de 1 à 30"
+tags: [forensic, identification, defender]
 
 consts:
-  index_osquery: "logs-osquery_manager.result-*"
-  journaux_bruts:
-    - 'C:\Windows\System32\winevt\Logs\Security.evtx'
-    - 'C:\Windows\System32\winevt\Logs\System.evtx'
-    - 'C:\Windows\System32\winevt\Logs\Microsoft-Windows-PowerShell%4Operational.evtx'
-  copier_fichier: true           # false = seulement l'empreinte du fichier suspect, jamais sa copie
-  copie_max_octets: 15000000
-  postes_exclus: "siem-dc"
-
-outputs:
-  - name: statut
-    type: string
+  defender_incident: "logs-m365_defender.incident-*"
+  index_forti: "logs-fortinet_fortigate.log-*"
+  index_cisco: "logs-cisco_ise.log-*"
+  index_endpoint: "logs-system.security-*"
+  index_serveur: "logs-windows.forwarded-*"
+  index_system: "logs-system.system-*"
+  index_entra: "logs-entityanalytics_entra_id.entity-*"
+  heure: "now-720h"
+  marge: "24h"
+  finmail: "@siem.loc"
+  fermer_si_resolu: false
+  index_poste: "endpoint.events.process~logs-endpoint.events.process-*¦endpoint.events.network~logs-endpoint.events.network-*¦endpoint.events.file~logs-endpoint.events.file-*¦endpoint.events.registry~logs-endpoint.events.registry-*¦windows.sysmon_operational~logs-windows.sysmon_operational-*¦windows.powershell~logs-windows.powershell*-*¦entityanalytics_entra_id.entity~logs-entityanalytics_entra_id.entity-*¦m365_defender.vulnerability~logs-m365_defender.vulnerability-*"
+  preuve_max: 500
 
 settings:
-  timeout: 73h
-  max-step-size: "25mb"
+  timeout: 30m
+  concurrency:
+    key: "investigation-{{ event.alerts[0].m365_defender.incident.alert.incident_id | default: event.rule.name }}"
+    strategy: queue
+    max: 1
+
+triggers:
+  - type: alert
 
 steps:
-  # Poste cible et agent en ligne
-  - name: cible
+  - name: alerte_recue
     type: data.set
     with:
-      hote_court: "{{ inputs.hote | downcase | strip | split: '.' | first }}"
-      chemin_sql: >-
-        {{- inputs.fichier | strip | replace: "'", "''" -}}
-      a_fichier: "{% if inputs.fichier != blank %}oui{% else %}non{% endif %}"
-      joker: "{% if inputs.fichier contains '*' or inputs.fichier contains '?' %}oui{% else %}non{% endif %}"
-      osquery_fini: "non"
-      nom_sql: >-
-        {% assign antislash = '\\' %}{{ inputs.fichier | strip | split: antislash | last | downcase | replace: "'", "''" }}
-      jours: "{% assign jours = inputs.jours | plus: 0 | round %}{% if jours < 1 %}1{% elsif jours > 30 %}30{% else %}{{ jours }}{% endif %}"
+      recu_incident: "{{ event.alerts[0].m365_defender.incident.alert.incident_id }}"
+      recu_alerte: "{{ event.alerts[0].m365_defender.incident.alert.id }}"
 
-  - name: exclusion
-    type: data.set
-    with:
-      exclu: "{% assign liste = consts.postes_exclus | downcase | remove: ' ' | prepend: ',' | append: ',' %}{% assign cherche = variables.hote_court | prepend: ',' | append: ',' %}{% if liste contains cherche %}oui{% else %}non{% endif %}"
-
-  - name: poste_exclu
-    type: workflow.fail
-    if: "variables.exclu : oui"
-    with:
-      message: "{{ variables.hote_court }} est dans la liste des postes exclus : collecte interdite"
-      reason: poste_exclu
-
-  - name: joker_refuse
-    type: workflow.fail
-    if: "variables.joker : oui"
-    with:
-      message: "Le chemin du fichier contient un joker : donner le chemin exact d'un seul fichier"
-      reason: joker_refuse
-
-  - name: agent_fleet
-    type: kibana.request
-    with:
-      method: GET
-      path: /api/fleet/agents
-      query:
-        perPage: 5
-        kuery: 'local_metadata.host.hostname : ("{{ variables.hote_court }}" or "{{ variables.hote_court | upcase }}" or {{ variables.hote_court }}.* or {{ variables.hote_court | upcase }}.*)'
-
-  - name: agent_choisi
-    type: data.set
-    with:
-      agent_id: "{% for agent in steps.agent_fleet.output.items %}{% if agent.status == 'online' %}{{ agent.id }}{% break %}{% endif %}{% endfor %}"
-
-  - name: agent_flag
-    type: data.set
-    with:
-      systeme: "{% for agent in steps.agent_fleet.output.items %}{% if agent.status == 'online' %}{% assign systeme = agent.local_metadata.os.family | append: ' ' | append: agent.local_metadata.os.platform | downcase %}{% if systeme contains 'windows' %}windows{% elsif systeme contains 'darwin' %}autre{% else %}linux{% endif %}{% break %}{% endif %}{% endfor %}"
-      a_agent: "{% if variables.agent_id != blank %}oui{% else %}non{% endif %}"
-
-  - name: agent_absent
-    type: workflow.fail
-    if: "variables.a_agent : non"
-    with:
-      message: "Aucun agent Elastic en ligne pour {{ inputs.hote }}"
-      reason: agent_hors_ligne
-
-  - name: systeme_non_gere
-    type: workflow.fail
-    if: "not variables.systeme : windows"
-    with:
-      message: "Système non pris en charge : la collecte malware est prévue pour Windows"
-      reason: systeme_non_gere
-
-  # Accord humain : rien n'est lu avant
-  - name: preparer_lien
-    type: data.set
-    with:
-      suffixe: "{{ execution.id | slice: 0, 8 }}"
-      lien: "{{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions"
-      case_pret: "non"
-
-  - name: attendre_case
-    type: while
-    condition: "not variables.case_pret : oui"
-    max-iterations:
-      limit: 18
-      on-limit: continue
-    steps:
-      - name: lire_case
-        type: cases.getCase
-        on-failure:
-          continue: true
-        with:
-          case_id: "{{ inputs.case_id }}"
-          include_comments: false
-      - name: etat_case
-        type: data.set
-        with:
-          case_pret: "{% assign c = steps.lire_case.output.case %}{% if c.description contains 'Analyse automatique en cours' %}non{% else %}oui{% endif %}"
-      - name: pause_case
-        type: wait
-        if: "variables.case_pret : non"
-        with:
-          duration: 10s
-
-  - name: dossier_incident
-    type: data.set
-    with:
-      depot_case: "{% assign d = '' %}{% for t in steps.lire_case.output.case.tags %}{% if t contains 'defender-incident-' %}{% assign d = t | replace: 'defender-incident-', 'MDE-' %}{% endif %}{% endfor %}{% if d == '' %}CASE-{{ inputs.case_id | slice: 0, 8 }}{% else %}{{ d }}{% endif %}"
-      depot_racine: "2_kit/malware/{{ variables.hote_court }}/{{ 'now' | date: '%Y-%m-%d_%Hh%M', 'UTC' }}-UTC_{{ variables.suffixe }}"
-      description_case: "{{ steps.lire_case.output.case.description | split: '—————' | last | strip }}"
-      description_lue: "{% if steps.lire_case.output.case.description != blank %}oui{% else %}non{% endif %}"
-
-  - name: lien_en_haut
-    type: cases.setDescription
-    if: "variables.description_lue : oui"
-    on-failure:
-      continue: true
-    with:
-      case_id: "{{ inputs.case_id }}"
-      description: |
-        ## ACTION REQUISE : collecte malware sur `{{ variables.hote_court }}`
-
-        **[CLIQUER ICI POUR RÉPONDRE]({{ variables.lien }})**
-
-        Vrai ou faux positif, et accord pour la collecte. Sans réponse sous 72 h, rien n'est lu sur le poste.
-
-        —————
-
-        {{ variables.description_case }}
-
-  - name: validation
-    type: waitForInput
-    timeout: 72h
-    with:
-      message: |
-        ## Collecte malware à valider
-        | | |
-        |---|---|
-        | Poste | **{{ inputs.hote }}** (agent {{ variables.agent_id }}) |
-        | Fichier suspect | {{ inputs.fichier | default: 'aucun' }} |
-        | Période | {{ variables.jours }} derniers jours |
-        | Case | {{ inputs.case_id }} |
-        | Motif | {{ inputs.motif }} |
-
-        **Pourquoi** : Comment le programme malveillant est-il arrivé, a-t-il été exécuté, qu'est-ce qui le relance ?
-
-        **Collecté** : programmes et connexions en cours, cache DNS, **historique web de tous les comptes sur la période**, programmes et archives de Téléchargements, Bureau, Public et Temp (noms et empreintes), traces d'exécution (Prefetch, UserAssist, ShimCache, Amcache), démarrage automatique, tâches, services, persistance cachée, détections de l'antivirus, effacement des journaux.
-
-        **Non collecté** : contenu des documents, mails, mots de passe, cookies.
-
-        **Copie du fichier suspect** : s'il est encore là (15 Mo au plus), il est copié par Elastic Defend dans une archive protégée par mot de passe (`elastic`), jamais exécutée, puis préservée avec les autres preuves.
-
-        **Journaux .evtx complets (Security, System, PowerShell)** : copiés aussi, sauf si vous répondez `true` à « sans_journaux ». Ils contiennent l'activité de tous les comptes du poste.
-
-        **Impact** : lecture seule, aucun script déposé. L'agent laisse quand même quelques traces (journaux, mémoire).
-      schema:
-        type: object
-        properties:
-          vrai_positif:
-            type: boolean
-            title: "C'est un vrai incident (vrai positif)"
-          approuve:
-            type: boolean
-            title: "J'autorise cette collecte"
-          sans_journaux:
-            type: boolean
-            title: "NE PAS copier les journaux Windows complets (.evtx)"
-          justification:
-            type: string
-            title: "Justification (consignée dans le Case)"
-            minLength: 10
-        required: ["vrai_positif", "approuve", "justification"]
-
-  - name: decision
-    type: data.set
-    with:
-      approuve: "{% assign sortie_validation = steps.validation.output.response | default: steps.validation.output %}{% assign texte = sortie_validation.justification | append: '' | strip %}{% if sortie_validation.approuve != true and sortie_validation.approuve != 'true' %}non{% elsif sortie_validation.vrai_positif != true and sortie_validation.vrai_positif != 'true' %}non{% elsif texte == blank or texte contains 'your_input' %}non{% else %}oui{% endif %}"
-      verdict: "{% assign sortie_validation = steps.validation.output.response | default: steps.validation.output %}{% if sortie_validation.vrai_positif == true or sortie_validation.vrai_positif == 'true' %}vrai positif{% else %}faux positif{% endif %}"
-      veut_bruts: "{% assign sortie_validation = steps.validation.output.response | default: steps.validation.output %}{% if sortie_validation.sans_journaux == true or sortie_validation.sans_journaux == 'true' %}non{% else %}oui{% endif %}"
-      refus_motif: "{% assign sortie_validation = steps.validation.output.response | default: steps.validation.output %}{% assign texte = sortie_validation.justification | append: '' | strip %}{% if texte == blank or texte contains 'your_input' %}justification manquante (texte d'exemple laissé) : relancer la collecte avec une vraie raison{% endif %}"
-      decide_le: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
-      justification: "{% assign sortie_validation = steps.validation.output.response | default: steps.validation.output %}{{ sortie_validation.justification | default: '-' }}"
-      approbateur: "{% assign qui = steps.validation.output.respondedBy %}{% if qui != blank %}{{ qui }}{% else %}non fourni par Kibana (collecte lancée par {{ execution.executedBy | default: 'inconnu' }}){% endif %}"
-
-  - name: consigner_decision
-    type: cases.addComment
-    with:
-      case_id: "{{ inputs.case_id }}"
-      comment: |
-        ## Collecte malware sur `{{ inputs.hote }}` : {% if variables.approuve == 'oui' %}autorisée{% else %}refusée{% endif %}
-        | Élément | Détail |
-        |---|---|
-        | Qualification | {{ variables.verdict }} |
-        | Décision | {{ variables.approbateur }}, le {{ 'now' | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }} |
-        | Justification | {{ variables.justification | strip_newlines | replace: '|', '│' }} |{% if variables.refus_motif != blank %}
-        | Refus automatique | {{ variables.refus_motif }} |{% endif %}
-        | Motif | {{ inputs.motif | strip_newlines | replace: '|', '│' }} |
-        | Période | {{ variables.jours }} derniers jours |
-        | Journaux .evtx complets | {% if variables.approuve == 'oui' %}{{ variables.veut_bruts }}{% else %}non{% endif %} |
-
-  - name: relire_description
-    type: cases.getCase
-    on-failure:
-      continue: true
-    with:
-      case_id: "{{ inputs.case_id }}"
-      include_comments: false
-
-  - name: description_actuelle
-    type: data.set
-    with:
-      description_case: "{{ steps.relire_description.output.case.description | split: '—————' | last | strip }}"
-      description_lue: "{% if steps.relire_description.output.case.description != blank %}oui{% else %}non{% endif %}"
-
-  - name: decision_en_haut
-    type: cases.setDescription
-    if: "variables.description_lue : oui"
-    on-failure:
-      continue: true
-    with:
-      case_id: "{{ inputs.case_id }}"
-      description: |
-        ## Collecte malware sur `{{ variables.hote_court }}` : {% if variables.approuve == 'oui' %}acceptée{% else %}refusée{% endif %} ({{ variables.verdict }})
-
-        [Exécution]({{ variables.lien }})
-
-        —————
-
-        {{ variables.description_case }}
-
-  - name: tag_qualification
-    type: cases.addTags
-    on-failure:
-      continue: true
-    with:
-      case_id: "{{ inputs.case_id }}"
-      tags: ["qualification-{{ variables.verdict | replace: ' ', '-' }}"]
-
-  - name: deposer_decision
-    type: http
-    connector-id: "connecteur-preuves"
-    timeout: 120s
-    on-failure:
-      retry:
-        max-attempts: 3
-        delay: 5s
-      continue: true
-    with:
-      path: "/"
-      method: POST
-      headers:
-        Content-Type: application/json
-      body:
-        case_id: "{{ variables.depot_case }}"
-        racine: "{{ variables.depot_racine }}"
-        dossier: "{{ variables.depot_racine }}"
-        nom: "decision.json"
-        workflow: "{{ workflow.name }}"
-        execution_id: "{{ execution.id }}"
-        commande: "Décision de collecte malware sur {{ variables.hote_court }}"
-        contenu:
-          qualification: "{{ variables.verdict }}"
-          collecte_autorisee: "{{ variables.approuve }}"
-          journaux_evtx_complets: "{% if variables.approuve == 'oui' %}{{ variables.veut_bruts }}{% else %}non{% endif %}"
-          justification: "{{ variables.justification }}"
-          decide_par: "{{ variables.approbateur }}"
-          decide_le: "{{ variables.decide_le }}"
-          motif: "{{ inputs.motif }}"
-          poste: "{{ variables.hote_court }}"
-          case_kibana: "{{ inputs.case_id }}"
-
-  - name: sortie_refus
-    type: workflow.output
-    if: "variables.approuve : non"
-    with:
-      statut: refusee
-
-  # Questions osquery, en lecture seule
-  - name: debut
-    type: data.set
-    with:
-      debut_collecte: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
-
-  - name: osquery_windows
-    type: kibana.request
-    on-failure:
-      continue: true
-    with:
-      method: POST
-      path: /api/osquery/live_queries
-      headers:
-        kbn-xsrf: "true"
-      body:
-        agent_ids: ["{{ variables.agent_id }}"]
-        case_ids: ["{{ inputs.case_id }}"]
-        queries:
-          - id: connexions
-            query: >-
-              SELECT DISTINCT p.name, p.path, s.remote_address, s.remote_port, s.state, CASE WHEN (lower(p.path) LIKE '%\users\public\%' OR lower(p.path) LIKE '%\downloads\%' OR lower(p.path) LIKE '%\temp\%' OR (lower(p.path) LIKE '%\appdata\%' AND lower(p.path) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(p.path) LIKE '%\programdata\%' AND lower(p.path) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(p.path), '\{{ variables.nom_sql }}') > 0 AND lower(p.path) NOT LIKE '%\windows\system32\%' AND lower(p.path) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM process_open_sockets s LEFT JOIN processes p USING (pid) WHERE s.remote_address NOT IN ('', '0', '0.0.0.0', '127.0.0.1', '::', '::1');
-            timeout: 180
-          - id: processus
-            query: >-
-              SELECT pid, parent, name, path, cmdline, datetime(start_time, 'unixepoch') AS demarre_utc, CASE WHEN (lower(path) LIKE '%\users\public\%' OR lower(path) LIKE '%\downloads\%' OR lower(path) LIKE '%\temp\%' OR (lower(path) LIKE '%\appdata\%' AND lower(path) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(path) LIKE '%\programdata\%' AND lower(path) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(path), '\{{ variables.nom_sql }}') > 0 AND lower(path) NOT LIKE '%\windows\system32\%' AND lower(path) NOT LIKE '%\windows\syswow64\%') OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(cmdline), '{{ variables.nom_sql }}') > 0 AND lower(cmdline) NOT LIKE '%\windows\system32\%' AND lower(cmdline) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM processes;
-            timeout: 180
-          - id: dns
-            query: >-
-              SELECT DISTINCT name, type, 'non' AS a_voir FROM dns_cache WHERE name NOT LIKE '%.arpa' LIMIT 500;
-            timeout: 180
-          - id: navigateurs
-            query: >-
-              SELECT datetime AS visite_utc, user AS compte, browser, profile_name, hostname, url, title, referring_url, transition_type, CASE WHEN (lower(url) LIKE '%.exe%' OR lower(url) LIKE '%.msi%' OR lower(url) LIKE '%.zip%' OR lower(url) LIKE '%.rar%' OR lower(url) LIKE '%.7z%' OR lower(url) LIKE '%.iso%' OR lower(url) LIKE '%.img%' OR lower(url) LIKE '%.hta%' OR lower(url) LIKE '%.vbs%' OR lower(url) LIKE '%.ps1%' OR lower(url) LIKE '%.scr%' OR lower(url) LIKE '%.bat%') OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(url), '{{ variables.nom_sql }}') > 0 AND lower(url) NOT LIKE '%\windows\system32\%' AND lower(url) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM elastic_browser_history WHERE timestamp > (strftime('%s', 'now') - {{ variables.jours }} * 86400) ORDER BY timestamp DESC LIMIT 3000;
-            timeout: 180
-          - id: telechargements
-            query: >-
-              SELECT f.path, f.size, datetime(f.btime, 'unixepoch') AS cree_utc, datetime(f.mtime, 'unixepoch') AS modifie_utc, h.sha256, CASE WHEN f.btime > (strftime('%s', 'now') - {{ variables.jours }} * 86400) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(f.path), '\{{ variables.nom_sql }}') > 0 AND lower(f.path) NOT LIKE '%\windows\system32\%' AND lower(f.path) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM file f LEFT JOIN hash h ON h.path = f.path WHERE (f.path LIKE 'C:\Users\%\Downloads\%' OR f.path LIKE 'C:\Users\%\Desktop\%' OR f.path LIKE 'C:\Users\%\AppData\Local\Temp\%' OR f.path LIKE 'C:\Users\Public\%' OR f.path LIKE 'C:\Windows\Temp\%') AND f.type = 'regular' AND f.size < 209715200 AND (lower(f.path) LIKE '%.exe' OR lower(f.path) LIKE '%.dll' OR lower(f.path) LIKE '%.msi' OR lower(f.path) LIKE '%.zip' OR lower(f.path) LIKE '%.rar' OR lower(f.path) LIKE '%.7z' OR lower(f.path) LIKE '%.iso' OR lower(f.path) LIKE '%.img' OR lower(f.path) LIKE '%.hta' OR lower(f.path) LIKE '%.vbs' OR lower(f.path) LIKE '%.js' OR lower(f.path) LIKE '%.ps1' OR lower(f.path) LIKE '%.scr' OR lower(f.path) LIKE '%.bat' OR lower(f.path) LIKE '%.cmd' OR lower(f.path) LIKE '%.lnk' OR lower(f.path) LIKE '%.docm' OR lower(f.path) LIKE '%.xlsm') LIMIT 1000;
-            timeout: 180
-          - id: prefetch
-            query: >-
-              SELECT filename, datetime(last_run_time, 'unixepoch') AS derniere_utc, run_count, other_run_times, path AS fichier_prefetch, hash, CASE WHEN lower(filename) IN ('certutil.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'regsvr32.exe', 'bitsadmin.exe', 'psexec.exe', 'psexesvc.exe', 'powershell.exe', 'wevtutil.exe') OR (('{{ variables.nom_sql }}' <> '' AND instr(lower(filename), '{{ variables.nom_sql }}') > 0 AND lower(filename) NOT LIKE '%\windows\system32\%' AND lower(filename) NOT LIKE '%\windows\syswow64\%') AND upper(accessed_files) NOT LIKE '%\WINDOWS\SYSTEM32\' || upper(filename) || '%') OR upper(accessed_files) LIKE '%\USERS\PUBLIC\%' || upper(filename) || '%' THEN 'oui' ELSE 'non' END AS a_voir FROM prefetch WHERE last_run_time > (strftime('%s', 'now') - {{ variables.jours }} * 86400) ORDER BY last_run_time DESC LIMIT 1000;
-            timeout: 180
-          - id: userassist
-            query: >-
-              SELECT u.username AS compte, a.sid, a.path, a.count AS nombre, datetime(a.last_execution_time, 'unixepoch') AS derniere_utc, CASE WHEN (lower(a.path) LIKE '%\users\public\%' OR lower(a.path) LIKE '%\downloads\%' OR lower(a.path) LIKE '%\temp\%' OR (lower(a.path) LIKE '%\appdata\%' AND lower(a.path) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(a.path) LIKE '%\programdata\%' AND lower(a.path) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(a.path), '\{{ variables.nom_sql }}') > 0 AND lower(a.path) NOT LIKE '%\windows\system32\%' AND lower(a.path) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM userassist a LEFT JOIN users u ON a.sid = u.uuid WHERE a.path <> '' AND a.last_execution_time > (strftime('%s', 'now') - {{ variables.jours }} * 86400) LIMIT 1000;
-            timeout: 180
-          - id: shimcache
-            query: >-
-              SELECT entry, path, datetime(modified_time, 'unixepoch') AS modifie_utc, execution_flag, CASE WHEN (lower(path) LIKE '%\users\public\%' OR lower(path) LIKE '%\downloads\%' OR lower(path) LIKE '%\temp\%' OR (lower(path) LIKE '%\appdata\%' AND lower(path) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(path) LIKE '%\programdata\%' AND lower(path) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(path), '\{{ variables.nom_sql }}') > 0 AND lower(path) NOT LIKE '%\windows\system32\%' AND lower(path) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM shimcache LIMIT 2000;
-            timeout: 180
-          - id: amcache
-            query: >-
-              SELECT name, coalesce(lower_case_long_path, root_dir_path) AS chemin, publisher, version, size, file_sha1, install_date, date_time AS inscrit_utc, CASE WHEN (lower(lower_case_long_path) LIKE '%\users\public\%' OR lower(lower_case_long_path) LIKE '%\downloads\%' OR lower(lower_case_long_path) LIKE '%\temp\%' OR (lower(lower_case_long_path) LIKE '%\appdata\%' AND lower(lower_case_long_path) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(lower_case_long_path) LIKE '%\programdata\%' AND lower(lower_case_long_path) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(lower_case_long_path), '\{{ variables.nom_sql }}') > 0 AND lower(lower_case_long_path) NOT LIKE '%\windows\system32\%' AND lower(lower_case_long_path) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM elastic_amcache_applications_view WHERE name IS NOT NULL AND name <> '' ORDER BY timestamp DESC LIMIT 3000;
-            timeout: 180
-          - id: persistance
-            query: >-
-              SELECT genre, nom, commande, detail, CASE WHEN lower(commande) LIKE '%\desktop.ini' THEN 'non' WHEN (lower(commande) LIKE '%\users\public\%' OR lower(commande) LIKE '%\downloads\%' OR lower(commande) LIKE '%\temp\%' OR (lower(commande) LIKE '%\appdata\%' AND lower(commande) NOT LIKE '%\appdata\local\microsoft\%') OR (lower(commande) LIKE '%\programdata\%' AND lower(commande) NOT LIKE '%\programdata\microsoft\windows defender\%')) OR ('{{ variables.nom_sql }}' <> '' AND instr(lower(commande), '\{{ variables.nom_sql }}') > 0 AND lower(commande) NOT LIKE '%\windows\system32\%' AND lower(commande) NOT LIKE '%\windows\syswow64\%') THEN 'oui' ELSE 'non' END AS a_voir FROM (SELECT 'Démarrage' AS genre, name AS nom, path AS commande, source AS detail FROM startup_items UNION ALL SELECT 'Tâche' AS genre, name AS nom, action AS commande, path AS detail FROM scheduled_tasks UNION ALL SELECT 'Service' AS genre, name AS nom, path AS commande, start_type || ' ' || status || ' ' || user_account AS detail FROM services);
-            timeout: 180
-          - id: cachee
-            query: >-
-              SELECT genre, name, valeur, CASE WHEN genre = 'WMI' OR (name = 'Shell' AND lower(valeur) <> 'explorer.exe') OR (name = 'Userinit' AND lower(valeur) NOT IN ('c:\windows\system32\userinit.exe,', 'c:\windows\system32\userinit.exe')) THEN 'oui' ELSE 'non' END AS a_voir FROM (SELECT 'WMI' AS genre, name, coalesce(command_line_template, '') || ' ' || coalesce(executable_path, '') AS valeur FROM wmi_cli_event_consumers UNION ALL SELECT 'WMI' AS genre, name, coalesce(script_file_name, '') || ' ' || coalesce(substr(script_text, 1, 300), '') AS valeur FROM wmi_script_event_consumers UNION ALL SELECT 'Winlogon' AS genre, name, data AS valeur FROM registry WHERE key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AND name IN ('Shell', 'Userinit') UNION ALL SELECT 'Lsa' AS genre, name, data AS valeur FROM registry WHERE key = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Lsa' AND name IN ('Authentication Packages', 'Security Packages', 'Notification Packages'));
-            timeout: 180
-          - id: detections
-            query: >-
-              SELECT datetime, eventid, json_extract(data, '$.EventData.Threat Name') AS menace, json_extract(data, '$.EventData.Path') AS chemin, data, 'oui' AS a_voir FROM windows_eventlog WHERE channel = 'Microsoft-Windows-Windows Defender/Operational' AND eventid IN (1116, 1117) LIMIT 200;
-            timeout: 180
-          - id: journal_efface
-            query: >-
-              SELECT datetime, eventid, channel, json_extract(data, '$.UserData.LogFileCleared.SubjectUserName') AS compte, data, 'oui' AS a_voir FROM windows_eventlog WHERE channel = 'Security' AND eventid = 1102 UNION ALL SELECT datetime, eventid, channel, json_extract(data, '$.UserData.LogFileCleared.SubjectUserName') AS compte, data, 'oui' AS a_voir FROM windows_eventlog WHERE channel = 'System' AND eventid = 104;
-            timeout: 180
-          - id: fichier
-            query: >-
-              SELECT f.path, f.size, datetime(f.btime, 'unixepoch') AS cree_utc, datetime(f.mtime, 'unixepoch') AS modifie_utc, h.sha256, 'oui' AS a_voir FROM file f JOIN hash h USING (path) WHERE f.path = '{{ variables.chemin_sql }}';
-            timeout: 180
-
-  - name: osquery_ids
-    type: data.set
-    with:
-      osquery_id: "{{ steps.osquery_windows.output.data.action_id }}"
-      i_connexions: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'connexions' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_processus: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'processus' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_dns: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'dns' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_navigateurs: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'navigateurs' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_telechargements: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'telechargements' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_prefetch: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'prefetch' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_userassist: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'userassist' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_shimcache: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'shimcache' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_amcache: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'amcache' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_persistance: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'persistance' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_cachee: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'cachee' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_detections: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'detections' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_journal_efface: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'journal_efface' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      i_fichier: "{% for requete in steps.osquery_windows.output.data.queries %}{% if requete.id == 'fichier' %}{{ requete.action_id }}{% endif %}{% endfor %}"
-      a_osquery: "{% if steps.osquery_windows.output.data.action_id != blank %}oui{% else %}non{% endif %}"
-
-  - name: attendre_osquery
-    type: while
-    condition: "variables.a_osquery : oui and not variables.osquery_fini : oui"
-    max-iterations:
-      limit: 36
-      on-limit: continue
-    steps:
-      - name: pause_osquery
-        type: wait
-        if: "variables.a_osquery : oui"
-        with:
-          duration: 10s
-      - name: statut_osquery
-        type: kibana.request
-        if: "variables.a_osquery : oui"
-        on-failure:
-          continue: true
-        with:
-          method: GET
-          path: "/api/osquery/live_queries/{{ variables.osquery_id }}"
-          headers:
-            kbn-xsrf: "true"
-      - name: maj_osquery
-        type: data.set
-        with:
-          osquery_fini: "{% if steps.statut_osquery.output.data.status == 'completed' %}oui{% else %}non{% endif %}"
-
-  - name: indexation
-    type: wait
-    if: "variables.a_osquery : oui"
-    with:
-      duration: 10s
-
-  - name: r_connexions
+  - name: identifier_incident
     type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
     with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_connexions }}" }
-
-  - name: r_processus
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_processus }}" }
-
-  - name: r_dns
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_dns }}" }
-
-  - name: r_navigateurs
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_navigateurs }}" }
-
-  - name: r_telechargements
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_telechargements }}" }
-
-  - name: r_prefetch
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_prefetch }}" }
-
-  - name: r_userassist
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_userassist }}" }
-
-  - name: r_shimcache
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_shimcache }}" }
-
-  - name: r_amcache
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_amcache }}" }
-
-  - name: r_persistance
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_persistance }}" }
-
-  - name: r_cachee
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_cachee }}" }
-
-  - name: r_detections
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_detections }}" }
-
-  - name: r_journal_efface
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_journal_efface }}" }
-
-  - name: r_fichier
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: "{{ consts.index_osquery }}"
-      size: 3000
-      track_total_hits: true
-      _source: ["@timestamp", "action_id", "osquery"]
-      query:
-        bool:
-          filter:
-            - term: { action_id: "{{ variables.i_fichier }}" }
-
-  - name: r_erreurs
-    type: elasticsearch.search
-    if: "variables.a_osquery : oui"
-    on-failure:
-      continue: true
-    with:
-      index: ".logs-osquery_manager.action.responses*,logs-osquery_manager.action.responses*"
-      ignore_unavailable: true
-      size: 100
-      _source: ["@timestamp", "action_id", "error"]
-      query:
-        bool:
-          filter:
-            - terms: { action_id: "${{ steps.osquery_windows.output.data.queries | map: 'action_id' }}" }
-            - exists: { field: "error" }
-
-  # Copie du fichier suspect
-  - name: copie_prevue
-    type: data.set
-    with:
-      copie_chemin: "{% assign sortie_r_fichier = steps.r_fichier.output.hits.hits[0]._source.osquery %}{% if consts.copier_fichier == true and inputs.fichier != blank and sortie_r_fichier.path != blank %}{{ sortie_r_fichier.path }}{% endif %}"
-      copie_taille: "{{ steps.r_fichier.output.hits.hits[0]._source.osquery.size | default: 0 }}"
-      copie_sha_osquery: "{{ steps.r_fichier.output.hits.hits[0]._source.osquery.sha256 }}"
-
-  - name: copie_flag
-    type: data.set
-    with:
-      a_copie: "{% assign nombre = variables.copie_taille | plus: 0 %}{% if variables.copie_chemin != blank and nombre <= consts.copie_max_octets %}oui{% else %}non{% endif %}"
-      copie_motif: "{% assign nombre = variables.copie_taille | plus: 0 %}{% if consts.copier_fichier != true %}copie désactivée (copier_fichier: false){% elsif inputs.fichier == blank %}aucun fichier indiqué{% elsif variables.copie_chemin == blank %}fichier absent du poste (ou question en échec){% elsif nombre > consts.copie_max_octets %}fichier trop gros ({{ nombre }} octets) : copie à faire à la main{% endif %}"
-
-  - name: copie_demande
-    type: kibana.request
-    if: "variables.a_copie : oui"
-    on-failure:
-      continue: true
-    with:
-      method: POST
-      path: /api/endpoint/action/get_file
-      headers:
-        kbn-xsrf: "true"
-      body:
-        endpoint_ids: ["{{ variables.agent_id }}"]
-        case_ids: ["{{ inputs.case_id }}"]
-        parameters:
-          path: "{{ variables.copie_chemin }}"
-        comment: "Kit forensic, copie du fichier suspect, exécution {{ execution.id }}, autorisée par {{ variables.approbateur }}"
-
-  - name: copie_ids
-    type: data.set
-    with:
-      copie_action: "{{ steps.copie_demande.output.data.id }}"
-      copie_fichier_id: "{{ steps.copie_demande.output.data.id }}.{{ variables.agent_id }}"
-      a_copie_action: "{% if steps.copie_demande.output.data.id != blank %}oui{% else %}non{% endif %}"
-      copie_finie: "non"
-
-  - name: attendre_copie
-    type: while
-    if: "variables.a_copie_action : oui"
-    condition: "variables.a_copie_action : oui and not variables.copie_finie : oui"
-    max-iterations:
-      limit: 30
-      on-limit: continue
-    steps:
-      - name: pause_copie
-        type: wait
-        with:
-          duration: 10s
-      - name: copie_etat
-        type: kibana.request
-        on-failure:
-          retry:
-            max-attempts: 3
-            delay: 10s
-          continue: true
-        with:
-          method: GET
-          path: "/api/endpoint/action/{{ variables.copie_action }}"
-      - name: maj_copie
-        type: data.set
-        with:
-          copie_finie: "{% if steps.copie_etat.output.data.isCompleted == true %}oui{% else %}non{% endif %}"
-
-  - name: copie_meta
-    type: elasticsearch.search
-    if: "variables.copie_finie : oui"
-    on-failure:
-      continue: true
-    with:
-      index: ".fleet-fileds-fromhost-meta-endpoint"
+      index: "{{ consts.defender_incident }}"
       size: 1
+      sort:
+        - _score: { order: desc }
+        - "@timestamp": { order: desc }
       query:
-        ids:
-          values: ["{{ variables.copie_fichier_id }}"]
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+          should:
+            - term: { m365_defender.incident.alert.incident_id: "{{ variables.recu_incident }}" }
+            - term: { m365_defender.incident.alert.id: "{{ variables.recu_alerte }}" }
+            - term: { m365_defender.incident.alert.title: "{% if variables.recu_incident == blank and variables.recu_alerte == blank %}{{ event.rule.name }}{% else %}-pas-de-recherche-par-titre-{% endif %}" }
+          minimum_should_match: 1
 
-  - name: copie_donnees
+  - name: read_defender
     type: elasticsearch.search
-    if: "variables.copie_finie : oui"
-    on-failure:
-      continue: true
     with:
-      index: ".fleet-fileds-fromhost-data-endpoint"
-      size: 10
-      track_total_hits: true
+      index: "{{ consts.defender_incident }}"
+      size: 100
+      collapse:
+        field: "m365_defender.incident.alert.id"
+      sort:
+        - "@timestamp": { order: desc }
       query:
-        term:
-          bid: "{{ variables.copie_fichier_id }}"
+        bool:
+          filter:
+            - range: { "@timestamp": { gte: "{{ consts.heure }}" } }
+            - term: { m365_defender.incident.alert.incident_id: "{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}" }
 
-  - name: copie_bilan
+  - name: verdict_socle
     type: data.set
     with:
-      copie_zip: "{{ steps.copie_meta.output.hits.hits[0]._source.file.size | default: 0 }}"
-      copie_morceaux: "{{ steps.copie_donnees.output.hits.total.value | default: 0 }}"
-      copie_etat_final: >-
-        {%- assign sortie_copie_etat = steps.copie_etat.output.data -%}{%- assign sortie_copie_meta = steps.copie_meta.output.hits.hits[0]._source.file -%}{%- assign nb_morceaux_lus = steps.copie_donnees.output.hits.hits | size -%}{%- assign nb_attendus = steps.copie_donnees.output.hits.total.value | default: 0 -%}
-        {%- if variables.a_copie == 'non' -%}non faite{%- elsif variables.a_copie_action == 'non' -%}refusée par Kibana{%- elsif variables.copie_finie != 'oui' -%}pas terminée en 5 min{%- elsif sortie_copie_etat.wasSuccessful != true -%}échec sur le poste{%- elsif sortie_copie_meta.Status != 'READY' -%}archive incomplète ({{ sortie_copie_meta.Status | default: 'introuvable' }}){%- elsif nb_morceaux_lus == 0 or nb_morceaux_lus != nb_attendus -%}morceaux manquants ({{ nb_morceaux_lus }} sur {{ nb_attendus }}){%- else -%}copiée{%- endif -%}
+      verdict: >-
+        {% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign classement = incident.classification | default: 'unknown' %}{% if classement == 'truePositive' %}reel{% elsif classement == 'falsePositive' %}faux_positif_probable{% else %}a_verifier{% endif %}
+      identifie_par: "{% assign trouve = steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert %}{% assign id_incident = trouve.incident_id | append: '' %}{% assign id_alerte = trouve.id | append: '' %}{% if trouve == blank %}aucun{% elsif variables.recu_incident != blank and id_incident == variables.recu_incident %}incident{% elsif variables.recu_alerte != blank and id_alerte == variables.recu_alerte %}alerte{% else %}titre{% endif %}"
+      signal_classification: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.classification | default: 'unknown' }}"
+      signal_statut: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status | default: 'inconnu' }}"
+      signal_severite: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity | default: 'inconnue' }}"
 
-  # Rapport dans le Case
-  - name: bilan
-    type: data.set
-    with:
-      n_connexions: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'connexions' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_connexions.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_connexions: "{% assign nombre = 0 %}{% for doc in steps.r_connexions.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_processus: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'processus' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_processus.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_processus: "{% assign nombre = 0 %}{% for doc in steps.r_processus.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_dns: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'dns' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_dns.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_dns: "{% assign nombre = 0 %}{% for doc in steps.r_dns.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_navigateurs: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'navigateurs' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_navigateurs.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_navigateurs: "{% assign nombre = 0 %}{% for doc in steps.r_navigateurs.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_telechargements: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'telechargements' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_telechargements.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_telechargements: "{% assign nombre = 0 %}{% for doc in steps.r_telechargements.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_prefetch: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'prefetch' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_prefetch.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_prefetch: "{% assign nombre = 0 %}{% for doc in steps.r_prefetch.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_userassist: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'userassist' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_userassist.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_userassist: "{% assign nombre = 0 %}{% for doc in steps.r_userassist.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_shimcache: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'shimcache' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_shimcache.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_shimcache: "{% assign nombre = 0 %}{% for doc in steps.r_shimcache.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_amcache: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'amcache' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_amcache.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_amcache: "{% assign nombre = 0 %}{% for doc in steps.r_amcache.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_persistance: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'persistance' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_persistance.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_persistance: "{% assign nombre = 0 %}{% for doc in steps.r_persistance.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_cachee: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'cachee' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_cachee.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_cachee: "{% assign nombre = 0 %}{% for doc in steps.r_cachee.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_detections: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'detections' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_detections.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_detections: "{% assign nombre = 0 %}{% for doc in steps.r_detections.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_journal_efface: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'journal_efface' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_journal_efface.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_journal_efface: "{% assign nombre = 0 %}{% for doc in steps.r_journal_efface.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-      n_fichier: "{% assign etat = 'sans_reponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.id == 'fichier' %}{% if requete.failed > 0 %}{% assign etat = 'echec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{% if etat == 'ok' and steps.r_fichier.error %}{% assign etat = 'illisible' %}{% endif %}{{ etat }}"
-      v_fichier: "{% assign nombre = 0 %}{% for doc in steps.r_fichier.output.hits.hits %}{% if doc._source.osquery.a_voir == 'oui' %}{% assign nombre = nombre | plus: 1 %}{% endif %}{% endfor %}{{ nombre }}"
-
-  - name: compter_echecs
-    type: data.set
-    with:
-      nb_questions_echec: "{% assign nb_echecs = 0 %}{% if variables.n_connexions != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_processus != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_dns != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_navigateurs != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_telechargements != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_prefetch != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_userassist != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_shimcache != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_amcache != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_persistance != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_cachee != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_detections != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_journal_efface != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{% if variables.n_fichier != 'ok' %}{% assign nb_echecs = nb_echecs | plus: 1 %}{% endif %}{{ nb_echecs }}"
-
-  - name: rapport
-    type: cases.addComment
-    on-failure:
-      fallback:
-        - name: rapport_court
-          type: cases.addComment
-          with:
-            case_id: "{{ inputs.case_id }}"
-            comment: |
-              ## Résultat de la collecte malware : `{{ inputs.hote }}` (détail refusé par Kibana, sans doute trop long)
-              | Question | État | À examiner |
-              |---|---|---|
-              | connexions | {{ variables.n_connexions }} | {{ variables.v_connexions }} |
-              | processus | {{ variables.n_processus }} | {{ variables.v_processus }} |
-              | dns | {{ variables.n_dns }} | {{ variables.v_dns }} |
-              | navigateurs | {{ variables.n_navigateurs }} | {{ variables.v_navigateurs }} |
-              | telechargements | {{ variables.n_telechargements }} | {{ variables.v_telechargements }} |
-              | prefetch | {{ variables.n_prefetch }} | {{ variables.v_prefetch }} |
-              | userassist | {{ variables.n_userassist }} | {{ variables.v_userassist }} |
-              | shimcache | {{ variables.n_shimcache }} | {{ variables.v_shimcache }} |
-              | amcache | {{ variables.n_amcache }} | {{ variables.v_amcache }} |
-              | persistance | {{ variables.n_persistance }} | {{ variables.v_persistance }} |
-              | cachee | {{ variables.n_cachee }} | {{ variables.v_cachee }} |
-              | detections | {{ variables.n_detections }} | {{ variables.v_detections }} |
-              | journal_efface | {{ variables.n_journal_efface }} | {{ variables.v_journal_efface }} |
-              | fichier | {{ variables.n_fichier }} | {{ variables.v_fichier }} |
-
-              Copie du fichier suspect : {{ variables.copie_etat_final }}. _[Exécution]({{ variables.lien }})_
-      continue: true
-    with:
-      case_id: "{{ inputs.case_id }}"
-      comment: |
-        ## Résultat de la collecte malware : `{{ inputs.hote }}`
-        {% if variables.a_osquery == 'non' %}**Non concluant** : osquery n'a pas accepté la demande.{% elsif variables.osquery_fini == 'non' %}**Incomplet** : toutes les réponses ne sont pas arrivées dans le délai.{% else %}{% assign nb_echecs = variables.nb_questions_echec | plus: 0 %}{% if nb_echecs == 0 %}Le poste a répondu aux 14 questions.{% else %}**{{ nb_echecs }} question(s) sans réponse exploitable**, notée(s) « non concluant ».{% endif %}{% endif %}
-
-        | Constat | Résultat |
-        |---|---|{% if inputs.fichier != blank %}
-        | Fichier suspect | {% if variables.n_fichier != 'ok' %}non concluant{% elsif steps.r_fichier.output.hits.total.value > 0 %}**présent sur le poste**{% else %}absent du poste au moment de la collecte{% endif %} |{% endif %}
-        | Programme suspect en cours | {% if variables.n_processus != 'ok' %}non concluant{% elsif variables.v_processus != '0' and variables.v_processus != 0 %}**{{ variables.v_processus }} à examiner**{% else %}aucun vu{% endif %} |
-        | Relance automatique | {% if variables.n_persistance != 'ok' %}non concluant{% elsif variables.v_persistance != '0' and variables.v_persistance != 0 %}**{{ variables.v_persistance }} à examiner**{% else %}aucune suspecte vue{% endif %} |
-        | Effacement de journaux | {% if variables.n_journal_efface != 'ok' %}non concluant{% elsif variables.v_journal_efface != '0' and variables.v_journal_efface != 0 %}**{{ variables.v_journal_efface }} trouvé(s)**{% else %}aucune trace dans les journaux actuels du poste{% endif %} |
-
-        | N° | Question | Réponse | À examiner |
-        |---|---|---|---|
-        | 1 | Avec qui le poste communique-t-il maintenant ? | {% if variables.n_connexions == 'ok' %}{% if steps.r_connexions.output.hits.total.value > 0 %}{{ steps.r_connexions.output.hits.total.value }} ligne(s){% if steps.r_connexions.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_connexions == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_connexions %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_connexions == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_connexions != '0' and variables.v_connexions != 0 %}**{{ variables.v_connexions }}**{% else %}-{% endif %} |
-        | 2 | Le programme suspect tourne-t-il encore ? | {% if variables.n_processus == 'ok' %}{% if steps.r_processus.output.hits.total.value > 0 %}{{ steps.r_processus.output.hits.total.value }} ligne(s){% if steps.r_processus.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_processus == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_processus %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_processus == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_processus != '0' and variables.v_processus != 0 %}**{{ variables.v_processus }}**{% else %}-{% endif %} |
-        | 3 | Quels noms le poste vient-il de demander au DNS ? | {% if variables.n_dns == 'ok' %}{% if steps.r_dns.output.hits.total.value > 0 %}{{ steps.r_dns.output.hits.total.value }} ligne(s){% if steps.r_dns.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_dns == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_dns %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_dns == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_dns != '0' and variables.v_dns != 0 %}**{{ variables.v_dns }}**{% else %}-{% endif %} |
-        | 4 | D'où vient le fichier ? (historique web) | {% if variables.n_navigateurs == 'ok' %}{% if steps.r_navigateurs.output.hits.total.value > 0 %}{{ steps.r_navigateurs.output.hits.total.value }} ligne(s){% if steps.r_navigateurs.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_navigateurs == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_navigateurs %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_navigateurs == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_navigateurs != '0' and variables.v_navigateurs != 0 %}**{{ variables.v_navigateurs }}**{% else %}-{% endif %} |
-        | 5 | Quels programmes et archives sont dans Téléchargements, Public et Temp ? | {% if variables.n_telechargements == 'ok' %}{% if steps.r_telechargements.output.hits.total.value > 0 %}{{ steps.r_telechargements.output.hits.total.value }} ligne(s){% if steps.r_telechargements.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_telechargements == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_telechargements %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_telechargements == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_telechargements != '0' and variables.v_telechargements != 0 %}**{{ variables.v_telechargements }}**{% else %}-{% endif %} |
-        | 6 | Qu'est-ce qui a été exécuté ? (Prefetch) | {% if variables.n_prefetch == 'ok' %}{% if steps.r_prefetch.output.hits.total.value > 0 %}{{ steps.r_prefetch.output.hits.total.value }} ligne(s){% if steps.r_prefetch.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_prefetch == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_prefetch %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_prefetch == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_prefetch != '0' and variables.v_prefetch != 0 %}**{{ variables.v_prefetch }}**{% else %}-{% endif %} |
-        | 7 | Qui a double-cliqué sur quoi ? (UserAssist) | {% if variables.n_userassist == 'ok' %}{% if steps.r_userassist.output.hits.total.value > 0 %}{{ steps.r_userassist.output.hits.total.value }} ligne(s){% if steps.r_userassist.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_userassist == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_userassist %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_userassist == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_userassist != '0' and variables.v_userassist != 0 %}**{{ variables.v_userassist }}**{% else %}-{% endif %} |
-        | 8 | Quels programmes Windows a-t-il rencontrés ? (ShimCache) | {% if variables.n_shimcache == 'ok' %}{% if steps.r_shimcache.output.hits.total.value > 0 %}{{ steps.r_shimcache.output.hits.total.value }} ligne(s){% if steps.r_shimcache.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_shimcache == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_shimcache %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_shimcache == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_shimcache != '0' and variables.v_shimcache != 0 %}**{{ variables.v_shimcache }}**{% else %}-{% endif %} |
-        | 9 | Quels programmes ont été inventoriés, avec quelle empreinte ? (Amcache) | {% if variables.n_amcache == 'ok' %}{% if steps.r_amcache.output.hits.total.value > 0 %}{{ steps.r_amcache.output.hits.total.value }} ligne(s){% if steps.r_amcache.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_amcache == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_amcache %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_amcache == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_amcache != '0' and variables.v_amcache != 0 %}**{{ variables.v_amcache }}**{% else %}-{% endif %} |
-        | 10 | Qu'est-ce qui le relance ? (démarrage, tâches, services) | {% if variables.n_persistance == 'ok' %}{% if steps.r_persistance.output.hits.total.value > 0 %}{{ steps.r_persistance.output.hits.total.value }} ligne(s){% if steps.r_persistance.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_persistance == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_persistance %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_persistance == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_persistance != '0' and variables.v_persistance != 0 %}**{{ variables.v_persistance }}**{% else %}-{% endif %} |
-        | 11 | Y a-t-il une persistance cachée ? (WMI, Winlogon, Lsa) | {% if variables.n_cachee == 'ok' %}{% if steps.r_cachee.output.hits.total.value > 0 %}{{ steps.r_cachee.output.hits.total.value }} ligne(s){% if steps.r_cachee.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_cachee == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_cachee %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_cachee == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_cachee != '0' and variables.v_cachee != 0 %}**{{ variables.v_cachee }}**{% else %}-{% endif %} |
-        | 12 | Qu'a vu l'antivirus de Windows ? | {% if variables.n_detections == 'ok' %}{% if steps.r_detections.output.hits.total.value > 0 %}{{ steps.r_detections.output.hits.total.value }} ligne(s){% if steps.r_detections.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_detections == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_detections %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_detections == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_detections != '0' and variables.v_detections != 0 %}**{{ variables.v_detections }}**{% else %}-{% endif %} |
-        | 13 | Les traces ont-elles été effacées ? | {% if variables.n_journal_efface == 'ok' %}{% if steps.r_journal_efface.output.hits.total.value > 0 %}{{ steps.r_journal_efface.output.hits.total.value }} ligne(s){% if steps.r_journal_efface.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_journal_efface == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_journal_efface %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_journal_efface == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %} | {% if variables.v_journal_efface != '0' and variables.v_journal_efface != 0 %}**{{ variables.v_journal_efface }}**{% else %}-{% endif %} |
-        | 14 | Le fichier suspect est-il encore là ? | {% if inputs.fichier == blank %}question non posée (aucun fichier indiqué){% else %}{% if variables.n_fichier == 'ok' %}{% if steps.r_fichier.output.hits.total.value > 0 %}{{ steps.r_fichier.output.hits.total.value }} ligne(s){% if steps.r_fichier.output.hits.total.value > 3000 %}, **3000 conservées**{% endif %}{% else %}aucun résultat{% endif %}{% elsif variables.n_fichier == 'echec' %}**non concluant** : requête en échec{% for doc in steps.r_erreurs.output.hits.hits %}{% if doc._source.action_id == variables.i_fichier %} (`{{ doc._source.error | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 140 }}`){% break %}{% endif %}{% endfor %}{% elsif variables.n_fichier == 'illisible' %}**non concluant** : réponse illisible{% else %}**non concluant** : pas de réponse{% endif %}{% endif %} | {% if variables.v_fichier != '0' and variables.v_fichier != 0 %}**{{ variables.v_fichier }}**{% else %}-{% endif %} |
-        
-        **Copie du fichier suspect : {{ variables.copie_etat_final }}**{% if variables.copie_motif != blank %} ({{ variables.copie_motif }}){% endif %}{% if variables.copie_etat_final == 'copiée' %}{% assign sorties_copie = steps.copie_etat.output.data.outputs %}{% assign candidat = sorties_copie[variables.agent_id].content.contents[0] %}
-
-        | Élément | Valeur |
-        |---|---|
-        | Fichier | `{{ candidat.path | default: variables.copie_chemin | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` ({{ candidat.size }} octets) |
-        | SHA-256 calculé par Elastic Defend sur le poste | `{{ candidat.sha256 }}` |
-        | SHA-256 lu par osquery | `{{ variables.copie_sha_osquery | default: '-' }}` : {% if candidat.sha256 == variables.copie_sha_osquery %}**identique**{% else %}**DIFFÉRENT, à vérifier**{% endif %} |
-        | Dates sur le poste (UTC) | créé {{ candidat.created | default: '-' }}, modifié {{ candidat.mtime | default: '-' }} |
-        | Archive | zip de {{ variables.copie_zip }} octets en {{ variables.copie_morceaux }} morceau(x), mot de passe `elastic`, **à n'ouvrir que dans un environnement d'analyse isolé** |
-        | Action Elastic Defend | `{{ variables.copie_action }}` (visible dans l'historique des actions de réponse) |{% endif %}
-
-        _Heures en UTC._
-
-        {% if variables.v_connexions != '0' and variables.v_connexions != 0 %}### Avec qui le poste communique-t-il maintenant ?
-        | Programme | Adresse | Port | État |
-        |---|---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_connexions.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | {{ ligne.remote_address | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.remote_port | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.state | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} |
-        {% endif %}{% endfor %}{% if variables.v_connexions > 12 %}
-        12 montrées sur {{ variables.v_connexions }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_processus != '0' and variables.v_processus != 0 %}### Le programme suspect tourne-t-il encore ?
-        | Programme | PID | Commande | Démarré (UTC) |
-        |---|---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_processus.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | {{ ligne.pid | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.cmdline | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | {{ ligne.demarre_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} |
-        {% endif %}{% endfor %}{% if variables.v_processus > 12 %}
-        12 montrées sur {{ variables.v_processus }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_navigateurs != '0' and variables.v_navigateurs != 0 %}### D'où vient le fichier ? (historique web)
-        | Visite (UTC) | Compte | Navigateur | Adresse |
-        |---|---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_navigateurs.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.visite_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.compte | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.browser | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.url | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_navigateurs > 12 %}
-        12 montrées sur {{ variables.v_navigateurs }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_telechargements != '0' and variables.v_telechargements != 0 %}### Quels programmes et archives sont dans Téléchargements, Public et Temp ?
-        | Créé (UTC) | Fichier | SHA-256 |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_telechargements.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.cree_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | `{{ ligne.sha256 | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_telechargements > 12 %}
-        12 montrées sur {{ variables.v_telechargements }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_prefetch != '0' and variables.v_prefetch != 0 %}### Qu'est-ce qui a été exécuté ? (Prefetch)
-        | Dernière exécution (UTC) | Programme | Nombre |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_prefetch.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.derniere_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.filename | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | {{ ligne.run_count | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} |
-        {% endif %}{% endfor %}{% if variables.v_prefetch > 12 %}
-        12 montrées sur {{ variables.v_prefetch }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_userassist != '0' and variables.v_userassist != 0 %}### Qui a double-cliqué sur quoi ? (UserAssist)
-        | Dernière exécution (UTC) | Compte | Programme | Nombre |
-        |---|---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_userassist.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.derniere_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.compte | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | {{ ligne.nombre | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} |
-        {% endif %}{% endfor %}{% if variables.v_userassist > 12 %}
-        12 montrées sur {{ variables.v_userassist }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_shimcache != '0' and variables.v_shimcache != 0 %}### Quels programmes Windows a-t-il rencontrés ? (ShimCache)
-        | Fichier modifié (UTC) | Programme |
-        |---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_shimcache.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.modifie_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_shimcache > 12 %}
-        12 montrées sur {{ variables.v_shimcache }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_amcache != '0' and variables.v_amcache != 0 %}### Quels programmes ont été inventoriés, avec quelle empreinte ? (Amcache)
-        | Inscrit (UTC) | Programme | SHA-1 |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_amcache.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.inscrit_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.chemin | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | `{{ ligne.file_sha1 | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_amcache > 12 %}
-        12 montrées sur {{ variables.v_amcache }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_persistance != '0' and variables.v_persistance != 0 %}### Qu'est-ce qui le relance ? (démarrage, tâches, services)
-        | Type | Nom | Commande |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_persistance.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.genre | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.nom | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.commande | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_persistance > 12 %}
-        12 montrées sur {{ variables.v_persistance }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_cachee != '0' and variables.v_cachee != 0 %}### Y a-t-il une persistance cachée ? (WMI, Winlogon, Lsa)
-        | Type | Nom | Valeur |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_cachee.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.genre | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.name | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.valeur | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_cachee > 12 %}
-        12 montrées sur {{ variables.v_cachee }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_detections != '0' and variables.v_detections != 0 %}### Qu'a vu l'antivirus de Windows ?
-        | Heure (UTC) | Menace | Fichier |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_detections.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.datetime | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.menace | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.chemin | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_detections > 12 %}
-        12 montrées sur {{ variables.v_detections }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_journal_efface != '0' and variables.v_journal_efface != 0 %}### Les traces ont-elles été effacées ?
-        | Heure (UTC) | Journal | Par |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_journal_efface.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.datetime | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.channel | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | {{ ligne.compte | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} |
-        {% endif %}{% endfor %}{% if variables.v_journal_efface > 12 %}
-        12 montrées sur {{ variables.v_journal_efface }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}{% if variables.v_fichier != '0' and variables.v_fichier != 0 %}### Le fichier suspect est-il encore là ?
-        | Créé (UTC) | Fichier | SHA-256 |
-        |---|---|---|
-        {% assign nombre = 0 %}{% for doc in steps.r_fichier.output.hits.hits %}{% assign ligne = doc._source.osquery %}{% if ligne.a_voir == 'oui' and nombre < 12 %}{% assign nombre = nombre | plus: 1 %}| {{ ligne.cree_utc | default: '-' | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }} | `{{ ligne.path | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` | `{{ ligne.sha256 | strip_newlines | replace: '|', '│' | replace: '`', "'" | truncate: 160 }}` |
-        {% endif %}{% endfor %}{% if variables.v_fichier > 12 %}
-        12 montrées sur {{ variables.v_fichier }}, toutes dans la preuve.
-        {% endif %}
-        {% endif %}
-        _[Exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
-
-  # Dépôt des preuves sur le SMB
-  - name: preparer_preuves
-    type: data.set
-    with:
-      preuves: ""
-      j_demandes: ""
-
-  - name: preserver_questions
-    type: foreach
-    if: "variables.a_osquery : oui"
-    foreach: "${{ steps.osquery_windows.output.data.queries }}"
-    iteration-on-failure:
-      continue: true
+  - name: has_incident
+    type: if
+    condition: "steps.read_defender.output.hits.total.value > 0"
+    else:
+      - name: log_pas_incident
+        type: console
+        with:
+          message: "Aucun incident Defender pour '{{ event.rule.name }}' depuis {{ consts.heure }} : pas de case."
     steps:
-      - name: question
+
+      - name: trouver_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.identifier_incident.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      - name: nouveau_case
+        type: if
+        condition: "steps.trouver_case.output.total : 0"
+        steps:
+          - name: create_a_case
+            type: cases.createCase
+            with:
+              title: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}MDE #{{ incident.alert.incident_id }} - {{ incident.display_name }}"
+              description: |
+                **Analyse automatique en cours** depuis le {{ now | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}. Ce texte est remplacé par la conclusion à la fin.
+                S'il reste affiché plus de 15 minutes, l'analyse n'a pas abouti : [voir l'exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions).
+              owner: securitySolution
+              tags:
+                - Automatic
+                - "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+
+      - name: case_cible
         type: data.set
         with:
-          q_nom: "{{ foreach.item.id }}"
-          q_etat: "{% assign etat = 'sans réponse' %}{% for requete in steps.statut_osquery.output.data.queries %}{% if requete.action_id == foreach.item.action_id %}{% if requete.failed > 0 %}{% assign etat = 'requête en échec' %}{% elsif requete.successful > 0 %}{% assign etat = 'ok' %}{% endif %}{% endif %}{% endfor %}{{ etat }}"
+          alerte_titre: "-"
+          alerte_id: "-"
+          preuves: ""
+          echecs: ""
+          bilan_kits: ""
+          nouvelle_alerte: "non"
+          obs_vus: "¦{% for observable in steps.trouver_case.output.cases[0].observables %}{{ observable.value }}¦{% endfor %}"
+          case_id: "{{ steps.create_a_case.output.case.id | default: steps.trouver_case.output.cases[0].id }}"
 
-      - name: lire_reponses
-        type: elasticsearch.search
+      - name: attacher_alerte
+        type: cases.addAlerts
         on-failure:
           continue: true
         with:
-          index: "{{ consts.index_osquery }}"
-          size: 3000
-          track_total_hits: true
-          query:
-            bool:
-              filter:
-                - term: { action_id: "{{ foreach.item.action_id }}" }
+          case_id: "{{ variables.case_id }}"
+          alerts:
+            - alertId: "{{ event.alerts[0]._id }}"
+              index: "{{ event.alerts[0]._index }}"
+              rule:
+                id: "{{ event.rule.id }}"
+                name: "{{ event.rule.name }}"
 
-      - name: deposer_question
-        type: http
-        if: "steps.lire_reponses.output.hits.total.value > 0"
-        connector-id: "connecteur-preuves"
-        timeout: 120s
-        on-failure:
-          retry:
-            max-attempts: 3
-            delay: 5s
-          continue: true
-        with:
-          path: "/"
-          method: POST
-          headers:
-            Content-Type: application/json
-          body:
-            case_id: "{{ variables.depot_case }}"
-            racine: "{{ variables.depot_racine }}"
-            dossier: "{{ variables.depot_racine }}/1_lecture"
-            nom: "{{ variables.q_nom }}.json"
-            workflow: "{{ workflow.name }}"
-            execution_id: "{{ execution.id }}"
-            commande: "${{ foreach.item.query }}"
-            requete:
-              outil: "osquery, via Elastic Agent"
-              agent_id: "{{ variables.agent_id }}"
-              action_id: "{{ foreach.item.action_id }}"
-              autorise_par: "{{ variables.approbateur }}"
-            contenu: "${{ steps.lire_reponses.output }}"
-
-      - name: noter_question
-        type: data.set
-        with:
-          preuves: "{% assign rep = steps.deposer_question.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign attendu = '/' | append: variables.q_nom | append: '.json' %}{% assign total = steps.lire_reponses.output.hits.total.value | default: 0 %}{{ variables.preuves }}{{ variables.q_nom }}¦{{ total }}¦{{ steps.lire_reponses.output.hits.hits | size }}¦{% if steps.lire_reponses.error %}ECHEC{% elsif total > 0 %}{% if rep.chemin contains attendu and rep.statut == 'ok' %}{{ rep.sha256 }}{% else %}ECHEC{% endif %}{% elsif variables.q_etat == 'ok' %}VIDE{% else %}NON CONCLUANT{% endif %}§"
-
-  - name: copie_a_deposer
-    type: data.set
-    with:
-      depot_copie: "{% if variables.copie_etat_final == 'copiée' %}oui{% else %}non{% endif %}"
-
-  - name: deposer_copie
-    type: http
-    if: "variables.depot_copie : oui"
-    connector-id: "connecteur-preuves"
-    timeout: 120s
-    on-failure:
-      retry:
-        max-attempts: 3
-        delay: 5s
-      continue: true
-    with:
-      path: "/"
-      method: POST
-      headers:
-        Content-Type: application/json
-      body:
-        case_id: "{{ variables.depot_case }}"
-        racine: "{{ variables.depot_racine }}"
-        dossier: "{{ variables.depot_racine }}/2_fichiers_copies"
-        nom: "fichier_suspect.json"
-        workflow: "{{ workflow.name }}"
-        execution_id: "{{ execution.id }}"
-        commande: "Elastic Defend get-file : {{ variables.copie_chemin }}"
-        requete:
-          action_id: "{{ variables.copie_action }}"
-        contenu:
-          chemin: "{{ variables.copie_chemin }}"
-          sha256_osquery: "{{ variables.copie_sha_osquery }}"
-          mot_de_passe_zip: "elastic (archive protégée par Elastic Defend pour éviter toute exécution)"
-          reconstitution: "trier les morceaux par le numéro qui termine leur _id, décoder data (base64), concaténer : le SHA-256 de chaque morceau doit valoir sha2, la taille totale file.size"
-          action: "${{ steps.copie_etat.output.data }}"
-          archive: "${{ steps.copie_meta.output.hits.hits }}"
-          morceaux: "${{ steps.copie_donnees.output.hits.hits }}"
-
-  - name: noter_copie
-    type: data.set
-    if: "variables.depot_copie : oui"
-    with:
-      preuves: "{% assign rep = steps.deposer_copie.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{{ variables.preuves }}fichier_copie¦1¦1¦{% if rep.statut == 'ok' and rep.sha256 != blank %}{{ rep.sha256 }}{% else %}ECHEC{% endif %}§"
-
-  # Journaux .evtx complets
-  - name: copier_journaux
-    type: foreach
-    if: "variables.veut_bruts : oui"
-    foreach: "${{ consts.journaux_bruts }}"
-    iteration-on-failure:
-      continue: true
-    steps:
-      - name: journal
-        type: data.set
-        with:
-          j_nom: "{{ foreach.item | split: 'Logs' | last | slice: 1, 200 | replace: '%4', '-' }}"
-          j_demandes: "{{ variables.j_demandes | default: '' }}{{ foreach.item | split: 'Logs' | last | slice: 1, 200 | replace: '%4', '-' }}¦"
-          j_fini: "non"
-          j_deposes: "0"
-          j_erreur: ""
-
-      - name: demander_journal
+      - name: lire_kits
         type: kibana.request
         on-failure:
           continue: true
         with:
-          method: POST
-          path: /api/endpoint/action/get_file
-          headers:
-            kbn-xsrf: "true"
-          body:
-            agent_type: endpoint
-            endpoint_ids: ["{{ variables.agent_id }}"]
-            comment: "{{ variables.depot_case }} : {{ variables.j_nom }}, autorisé par {{ variables.approbateur }}"
-            parameters:
-              path: "${{ foreach.item }}"
+          method: GET
+          path: /api/workflows
+          query:
+            size: 100
 
-      - name: journal_action
+      - name: etat_kits
         type: data.set
         with:
-          j_action: "{{ steps.demander_journal.output.data.id | default: 'aucune' }}"
-          j_fini: "{% if steps.demander_journal.output.data.id %}non{% else %}refusé{% endif %}"
-          j_erreur: "{% unless steps.demander_journal.output.data.id %}{{ steps.demander_journal.error.message | default: 'pas de réponse' | strip_newlines | replace: '|', ' ' | replace: '¦', ' ' | replace: '§', ' ' | truncate: 160 }}{% endunless %}"
+          kits_actifs: "${{ steps.lire_kits.output.results | where: 'enabled', true | map: 'id' }}"
 
-      - name: attendre_journal
-        type: while
-        if: "variables.j_fini : non"
-        condition: "variables.j_fini : non"
-        max-iterations:
-          limit: 90
-          on-limit: continue
+      - name: fenetre
+        type: data.set
+        with:
+          ip_poste: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign ip_2 = element.lastIpAddress | default: element.last_ip_address -%}{%- if resultat == '' and ip_2 != blank -%}{%- assign resultat = ip_2 -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          a_ip: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign ip_2 = element.lastIpAddress | default: element.last_ip_address -%}{%- if resultat == '' and ip_2 != blank -%}{%- assign resultat = ip_2 -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- if resultat != '' -%}oui{%- else -%}non{%- endif -%}
+          hote: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name -%}{%- if resultat == '' and machine != blank -%}{%- assign resultat = machine -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | downcase -}}
+          a_hote: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name -%}{%- if resultat == '' and machine != blank -%}{%- assign resultat = machine -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- if resultat != '' -%}oui{%- else -%}non{%- endif -%}
+          sam: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name -%}{%- if resultat == '' and compte != blank -%}{%- assign resultat = compte -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          upn: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign upn = element.user_account.user_principal_name -%}{%- if resultat == '' and upn != blank -%}{%- assign resultat = upn -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          machines: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name | downcase -%}{%- if machine != blank -%}{%- assign resultat = resultat | append: machine | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | split: '¦' | uniq | join: ', ' -}}
+          comptes: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name | downcase -%}{%- if compte != blank -%}{%- assign resultat = resultat | append: compte | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat | split: '¦' | uniq | join: ', ' -}}
+          debut: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'first_activity_datetime' | compact | sort | first | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}"
+          debut_iso: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'first_activity_datetime' | compact | sort | first | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+          fin: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}"
+          fin_iso: "{{ steps.read_defender.output.hits.hits | map: '_source' | map: 'm365_defender' | map: 'incident' | map: 'alert' | map: 'last_activity_datetime' | compact | sort | last | default: steps.read_defender.output.hits.hits[0]._source['@timestamp'] }}"
+
+      - name: nommer_preuve
+        type: data.set
+        with:
+          ips: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% for element in doc._source.m365_defender.incident.alert.evidence %}{% assign ip_2 = element.lastIpAddress | default: element.last_ip_address %}{% if ip_2 != blank %}{% assign resultat = resultat | append: ip_2 | append: ',' %}{% endif %}{% endfor %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          domaines: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% for element in doc._source.m365_defender.incident.alert.evidence %}{% assign url = element.url | append: ' ' %}{% for adresse_web in element.urls %}{% assign url = url | append: adresse_web | append: ' ' %}{% endfor %}{% assign url = url | split: ' ' %}{% for adresse_web in url %}{% assign domaine = adresse_web | split: '://' | last | split: '/' | first | split: ':' | first | downcase %}{% if domaine contains '.' %}{% assign resultat = resultat | append: domaine | append: ',' %}{% endif %}{% endfor %}{% endfor %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          empreintes: "{% assign resultat = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% if doc._source.file.hash.sha256 != blank %}{% assign resultat = resultat | append: doc._source.file.hash.sha256 | append: ',' %}{% endif %}{% endfor %}{{ resultat | split: ',' | uniq | join: ',' }}"
+          nom_preuve: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{{ 'MDE-' | append: incident.alert.incident_id | append: '_' | append: incident.display_name | replace: ' - ', '-' | replace: ' & ', '-' | replace: ' ', '-' | replace: \"'\", '-' | replace: '(', '' | replace: ')', '' | strip_newlines }}"
+
+      - name: cibles
+        type: data.set
+        with:
+          postes_ip: >-
+            {%- assign vus = '¦' -%}{%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | default: element.device_dns_name | default: element.deviceDnsName -%}{%- if machine != blank -%}{%- assign machine = machine | split: '.' | first | downcase | strip -%}{%- assign cle = '¦' | append: machine | append: '¦' -%}{%- unless vus contains cle -%}{%- assign vus = vus | append: machine | append: '¦' -%}{%- assign ips = ',' -%}{%- for doc_2 in steps.read_defender.output.hits.hits -%}{%- for element_2 in doc_2._source.m365_defender.incident.alert.evidence -%}{%- assign machine_2 = element_2.hostName | default: element_2.host_name | default: element_2.device_dns_name | default: element_2.deviceDnsName | split: '.' | first | downcase | strip -%}{%- if machine_2 == machine -%}{%- assign ip_2 = element_2.lastIpAddress | default: element_2.last_ip_address -%}{%- if ip_2 != blank -%}{%- assign ip_cle = ',' | append: ip_2 | append: ',' -%}{%- unless ips contains ip_cle -%}{%- assign ips = ips | append: ip_2 | append: ',' -%}{%- endunless -%}{%- endif -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{%- assign resultat = resultat | append: machine | append: '~' | append: ips | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          comptes_txt: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign compte = element.user_account.account_name | default: element.userAccount.accountName -%}{%- if compte != blank -%}{%- assign valeur_b = compte | downcase -%}{%- assign resultat = resultat | append: compte | append: '¦' | append: valeur_b | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+          upns_txt: >-
+            {%- assign resultat = '' -%}{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign upn = element.user_account.user_principal_name | default: element.userAccount.userPrincipalName -%}{%- if upn != blank -%}{%- assign valeur_b = upn | downcase -%}{%- assign resultat = resultat | append: upn | append: '¦' | append: valeur_b | append: '¦' -%}{%- endif -%}{%- endfor -%}{%- endfor -%}{{- resultat -}}
+
+      - name: cibles_recherche
+        type: data.set
+        with:
+          postes_motif: >-
+            {%- assign resultat = '' -%}{%- assign liste = variables.postes_ip | split: '¦' -%}{%- for element_l in liste limit: 30 -%}{%- assign nombre = element_l | split: '~' | first | remove: '(' | remove: ')' | remove: '|' | remove: '*' | remove: '+' | remove: '?' | remove: '[' | remove: ']' | remove: '{' | remove: '}' | remove: '"' | remove: '#' | remove: '@' | remove: '&' | remove: '<' | remove: '>' | remove: '~' -%}{%- if nombre != blank -%}{%- if resultat != '' -%}{%- assign resultat = resultat | append: '|' -%}{%- endif -%}{%- assign resultat = resultat | append: nombre -%}{%- endif -%}{%- endfor -%}{%- if resultat == '' -%}aucun-poste-connu{%- else -%}({{- resultat -}})([.].*)?{%- endif -%}
+          postes_kuery: >-
+            {%- assign resultat = '' -%}{%- assign liste = variables.postes_ip | split: '¦' -%}{%- for element_l in liste limit: 30 -%}{%- assign nombre = element_l | split: '~' | first | remove: '"' | remove: '\\' -%}{%- if nombre != blank -%}{%- assign marque = nombre | upcase -%}{%- if resultat != '' -%}{%- assign resultat = resultat | append: ' or ' -%}{%- endif -%}{%- assign resultat = resultat | append: '"' | append: nombre | append: '" or "' | append: marque | append: '"' -%}{%- endif -%}{%- endfor -%}{%- if resultat == '' -%}"aucun-poste-connu"{%- else -%}{{- resultat -}}{%- endif -%}
+          comptes_liste: "${{ variables.comptes_txt | split: '¦' | compact | uniq }}"
+          upns_liste: "${{ variables.upns_txt | split: '¦' | compact | uniq }}"
+          ips_liste: "${{ variables.ips | split: ',' | compact | uniq }}"
+
+      # Toutes les alertes en un seul passage
+      - name: alertes_vues
+        type: data.set
+        with:
+          tags_vus: "¦{{ steps.trouver_case.output.cases[0].tags | join: '¦' }}¦"
+
+      - name: trier_alertes
+        type: data.set
+        with:
+          nouvelle_alerte: "{% assign rep = 'non' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign rep = 'oui' %}{% endunless %}{% endfor %}{{ rep }}"
+          alerte_compte: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦T1078¦T1110¦T1098¦T1557¦' contains base or '¦T1528¦T1539¦T1550.001¦T1550.004¦T1556.006¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+          alerte_malware: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦T1059¦T1218¦T1053¦T1543¦T1547¦T1071¦T1573¦' contains base or '¦T1105¦T1204¦T1204.002¦T1204.003¦T1204.004¦T1486¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+          alerte_exfiltration: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦T1020¦T1567¦' contains base or '¦T1041¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+          alerte_c2: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦T1071¦T1573¦T1090¦' contains base or '¦T1095¦T1219¦T1572¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+          alerte_vuln: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦' contains base or '¦T1190¦T1210¦T1068¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+          alerte_phishing: "{% assign choix = '' %}{% assign secours = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% assign ok = false %}{% for tech in techs %}{% assign base = tech | split: '.' | first | prepend: '¦' | append: '¦' %}{% assign exact = tech | prepend: '¦' | append: '¦' %}{% if '¦T1566¦T1598¦' contains base or '¦T1204.001¦' contains exact %}{% assign ok = true %}{% endif %}{% endfor %}{% if ok %}{% if secours == '' %}{% assign secours = doc._source.m365_defender.incident.alert.id %}{% endif %}{% if choix == '' and doc._source.file.hash.sha256 != blank %}{% assign choix = doc._source.m365_defender.incident.alert.id %}{% endif %}{% endif %}{% endunless %}{% endfor %}{% if choix == '' %}{{ secours }}{% else %}{{ choix }}{% endif %}"
+
+      - name: preparer_case
+        type: data.set
+        with:
+          tags_txt: "{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}defender-alerte-{{ doc._source.m365_defender.incident.alert.id }}¦{% assign techs = doc._source.threat.technique.subtechnique.id | join: '¦' | split: '¦' %}{% if techs[0] != blank %}mitre-{{ techs[0] }}¦{% endif %}{% endunless %}{% endfor %}{% if variables.alerte_compte != blank %}account-compromise¦{% endif %}{% if variables.alerte_malware != blank %}malware¦{% endif %}{% if variables.alerte_exfiltration != blank %}exfiltration¦{% endif %}{% if variables.alerte_c2 != blank %}command-and-control¦{% endif %}{% if variables.alerte_vuln != blank %}vulnerability-exploitation¦{% endif %}{% if variables.alerte_phishing != blank %}phishing¦{% endif %}"
+          obs_json: >-
+            {%- assign vus = variables.obs_vus -%}{%- assign nb = 0 -%}[{%- for doc in steps.read_defender.output.hits.hits -%}{%- for element in doc._source.m365_defender.incident.alert.evidence -%}{%- assign machine = element.hostName | default: element.host_name | downcase -%}{%- assign ip = element.lastIpAddress | default: element.last_ip_address -%}{%- assign mail = element.user_account.user_principal_name | downcase -%}{%- assign m1 = machine | prepend: '¦' | append: '¦' -%}{%- assign m2 = ip | prepend: '¦' | append: '¦' -%}{%- assign m3 = mail | prepend: '¦' | append: '¦' -%}{%- if nb < 20 and machine != blank -%}{%- unless vus contains m1 -%}{%- if nb > 0 -%},{%- endif -%}{"typeKey":"observable-type-hostname","value":{{ machine | json }},"description":"Machine de l'alerte"}{%- assign nb = nb | plus: 1 -%}{%- assign vus = vus | append: machine | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- if nb < 20 and ip contains '.' -%}{%- unless vus contains m2 -%}{%- if nb > 0 -%},{%- endif -%}{"typeKey":"observable-type-ipv4","value":{{ ip | json }},"description":"IP de la machine"}{%- assign nb = nb | plus: 1 -%}{%- assign vus = vus | append: ip | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- if nb < 20 and mail contains '@' -%}{%- unless vus contains m3 -%}{%- if nb > 0 -%},{%- endif -%}{"typeKey":"observable-type-email","value":{{ mail | json }},"description":"Compte concerné"}{%- assign nb = nb | plus: 1 -%}{%- assign vus = vus | append: mail | append: '¦' -%}{%- endunless -%}{%- endif -%}{%- endfor -%}{%- endfor -%}]
+          ioc_ips: "{% assign l = '' %}{% for doc in steps.read_defender.output.hits.hits %}{% assign l = l | append: ',' %}{% assign src = doc._source.source.ip | join: ',' %}{% assign l = l | append: src | append: ',' %}{% for element in doc._source.m365_defender.incident.alert.evidence %}{% assign l = l | append: element.ip_address | append: ',' %}{% endfor %}{% endfor %}{% assign l = l | split: ',' | uniq %}{% assign postes = variables.ips | prepend: ',' | append: ',' %}{% for ip in l %}{% assign m = ip | prepend: ',' | append: ',' %}{% if ip != blank %}{% unless postes contains m %}{{ ip }},{% endunless %}{% endif %}{% endfor %}"
+
+      - name: alertes_nouvelles
+        type: if
+        condition: "variables.nouvelle_alerte : oui"
         steps:
-          - name: pause_journal
-            type: wait
+
+          - name: observables_nouveaux
+            type: data.set
             with:
-              duration: 10s
-          - name: etat_journal
-            type: kibana.request
+              a_obs: "{% if variables.obs_json contains 'typeKey' %}oui{% else %}non{% endif %}"
+
+          # Un seul commentaire pour toutes les nouvelles alertes
+          - name: commenter_alertes
+            type: cases.addComment
+            on-failure:
+              fallback:
+                - name: commenter_alertes_court
+                  type: cases.addComment
+                  with:
+                    case_id: "{{ variables.case_id }}"
+                    comment: |
+                      ## Alertes (détail refusé par Kibana, sans doute trop long)
+                      {% for doc in steps.read_defender.output.hits.hits limit: 50 %}- {{ doc._source.m365_defender.incident.alert.title }} ({{ doc._source.m365_defender.incident.alert.severity }})
+                      {% endfor %}
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% assign nb_alertes = 0 %}{% for doc in steps.read_defender.output.hits.hits %}{% assign marque = '¦defender-alerte-' | append: doc._source.m365_defender.incident.alert.id | append: '¦' %}{% unless variables.tags_vus contains marque %}{% assign nb_alertes = nb_alertes | plus: 1 %}{% if nb_alertes <= 8 %}
+                {% assign alerte = doc._source.m365_defender.incident.alert %}{% assign source = doc._source %}## Alerte : {{ alerte.title }}
+                Sévérité {{ alerte.severity | default: source.m365_defender.incident.severity }} - le {{ alerte.first_activity_datetime | default: source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }}{% if alerte.incident_web_url.original != blank %} - [ouvrir dans Defender]({{ alerte.incident_web_url.original }}){% endif %}
+
+                {% assign vus = '¦' %}{% capture lm %}{% for element in alerte.evidence %}{% assign machine = element.hostName | default: element.host_name | default: element.device_dns_name %}{% assign marque = '¦' | append: machine | append: '¦' %}{% if machine != blank %}{% unless vus contains marque %}{% assign vus = vus | append: machine | append: '¦' %}| {{ machine }} | {{ element.lastIpAddress | default: element.last_ip_address | default: '-' }} | {{ element.lastExternalIpAddress | default: element.last_external_ip_address | default: '-' }} | {{ element.os_platform | default: source.host.os.name | default: '-' }} {{ element.version | default: source.host.os.version }} | {{ element.dnsDomain | default: element.dns_domain | default: '-' }} | {{ element.rbac_group.name | default: '-' }} | {{ element.tags | join: ', ' | default: '-' }} | {{ element.health_status | default: '-' }} / {{ element.onboarding_status | default: '-' }} | {{ element.first_seen_datetime | date: '%d/%m/%Y', 'Europe/Brussels' | default: '-' }} | {{ element.mde_device_id | default: '-' }} |
+                {% endunless %}{% endif %}{% endfor %}{% endcapture %}{% assign vus = '¦' %}{% capture lc %}{% for element in alerte.evidence %}{% assign compte = element.user_account.account_name %}{% assign marque = '¦' | append: compte | append: '¦' %}{% if compte != blank %}{% unless vus contains marque %}{% assign vus = vus | append: compte | append: '¦' %}| {{ compte }} | {{ element.user_account.display_name | default: element.display_name | default: '-' }} | {% assign valeur = '-' %}{% for element_2 in alerte.evidence %}{% if element_2.user_account.account_name == compte and element_2.user_account.user_principal_name != blank %}{% assign valeur = element_2.user_account.user_principal_name %}{% break %}{% endif %}{% endfor %}{{ valeur }} | {{ element.user_account.domain_name | default: '-' }} | {{ element.user_account.user_sid | default: '-' }} |
+                {% endunless %}{% endif %}{% endfor %}{% endcapture %}### Machines
+                {% if lm != blank %}| Machine | IP | IP externe | Système | Domaine | Groupe | Tags | Agent Defender | Vue depuis | ID Defender |
+                |---|---|---|---|---|---|---|---|---|---|
+                {{ lm | strip }}{% else %}Aucune machine dans l'alerte.{% endif %}
+
+                ### Comptes
+                {% if lc != blank %}| Compte | Nom | Mail | Domaine | SID |
+                |---|---|---|---|---|
+                {{ lc | strip }}{% else %}Aucun compte dans l'alerte.{% endif %}
+
+                ### Autres éléments
+                | Élément | Valeur |
+                |---|---|
+                | Alerte Defender | `{{ alerte.id }}` - statut {{ source.m365_defender.incident.status | default: '-' }} |
+                {% assign adresses = '' %}{% for compte_vu in source.related.user %}{% if compte_vu contains '@' %}{% assign vu = false %}{% for element in alerte.evidence %}{% if element.user_account.user_principal_name == compte_vu %}{% assign vu = true %}{% endif %}{% endfor %}{% unless vu %}{% assign adresses = adresses | append: compte_vu | append: '¦' %}{% endunless %}{% endif %}{% endfor %}{% assign adresses = adresses | split: '¦' | uniq | join: ', ' %}{% if adresses != blank %}| Autres adresses citées | {{ adresses }} |
+                {% endif %}{% if source.file.name %}| Fichier | `{{ source.file.path | default: source.file.name | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                {% if source.file.hash.sha256 %}| SHA-256 | `{{ source.file.hash.sha256 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                {% elsif source.file.hash.sha1 %}| SHA-1 | `{{ source.file.hash.sha1 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                {% endif %}{% endif %}{% for element in alerte.evidence %}{% if element.process.command_line != blank %}| Processus | `{{ element.process.command_line | truncate: 400 | strip_newlines | replace: '|', '│' | replace: '`', "'" }}`{% if element.parent_process.image_file.name != blank %} (lancé par {{ element.parent_process.image_file.name }}){% endif %} |
+                {% endif %}{% endfor %}{% assign liste_u = '' %}{% for element in alerte.evidence %}{% if element.url != blank %}{% assign liste_u = liste_u | append: element.url | append: '¦' %}{% endif %}{% for adresse_web in element.urls %}{% assign liste_u = liste_u | append: adresse_web | append: '¦' %}{% endfor %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq %}{% for adresse_web in liste_u %}{% if adresse_web != blank %}| URL | `{{ adresse_web | strip_newlines | replace: '|', '│' | replace: '`', "'" }}` |
+                {% endif %}{% endfor %}{% assign liste_u = '' %}{% for element in alerte.evidence %}{% if element.p1_sender.domain_name != blank %}{% assign liste_u = liste_u | append: element.p1_sender.domain_name | append: '¦' %}{% endif %}{% for domaine_2 in element.p1_sender.domain_names %}{% assign liste_u = liste_u | append: domaine_2 | append: '¦' %}{% endfor %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq | join: ', ' %}{% if liste_u != blank %}| Domaine expéditeur | `{{ liste_u }}` |
+                {% endif %}{% assign liste_u = source.source.ip | join: '¦' | append: '¦' %}{% for element in alerte.evidence %}{% if element.ip_address != blank %}{% assign liste_u = liste_u | append: element.ip_address | append: '¦' %}{% endif %}{% endfor %}{% assign liste_u = liste_u | split: '¦' | uniq %}{% for element_u in liste_u %}{% if element_u != blank %}| IP citée par l'alerte | {{ element_u }} |
+                {% endif %}{% endfor %}{% if source.user_agent.original != blank %}| Navigateur | `{{ source.user_agent.original }}` |
+                {% endif %}{% assign valeur = source.threat.technique.subtechnique.id | join: ', ' %}{% if valeur != blank %}| MITRE | {{ valeur }} ({{ source.threat.tactic.name | join: ', ' }}) |
+                {% endif %}
+                {% else %}- Autre alerte : {{ doc._source.m365_defender.incident.alert.title }} ({{ doc._source.m365_defender.incident.alert.severity }})
+                {% endif %}{% endunless %}{% endfor %}
+
+          - name: ajouter_observables
+            type: cases.addObservables
+            if: "variables.a_obs : oui"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              observables: "${{ variables.obs_json | json_parse }}"
+
+          # Un kit par scenario, sur l'alerte la plus complete
+          - name: choisir_kits
+            type: data.set
+            with:
+              lancer_compte: "{% if variables.alerte_compte == blank or variables.verdict == 'faux_positif_probable' %}non{% else %}oui{% endif %}"
+              lancer_malware: "{% if variables.alerte_malware == blank or variables.verdict == 'faux_positif_probable' %}non{% else %}oui{% endif %}"
+              lancer_exfiltration: "{% if variables.alerte_exfiltration == blank or variables.verdict == 'faux_positif_probable' %}non{% else %}oui{% endif %}"
+              lancer_vuln: "{% if variables.alerte_vuln == blank or variables.verdict == 'faux_positif_probable' %}non{% else %}oui{% endif %}"
+              lancer_phishing: "{% if variables.alerte_phishing == blank or variables.verdict == 'faux_positif_probable' %}non{% else %}oui{% endif %}"
+
+          - name: kit_compte
+            type: workflow.execute
+            if: "variables.lancer_compte : oui"
+            on-failure:
+              continue: true
+            with:
+              workflow-id: kit-compromission-compte-2
+              inputs:
+                case_id: "{{ variables.case_id }}"
+                alert_id: "{{ variables.alerte_compte }}"
+
+          - name: kit_malware
+            type: workflow.execute
+            if: "variables.lancer_malware : oui"
+            on-failure:
+              continue: true
+            with:
+              workflow-id: kit-malware-2
+              inputs:
+                case_id: "{{ variables.case_id }}"
+                alert_id: "{{ variables.alerte_malware }}"
+
+          - name: kit_exfiltration
+            type: workflow.execute
+            if: "variables.lancer_exfiltration : oui"
+            on-failure:
+              continue: true
+            with:
+              workflow-id: kit-exfiltration-2
+              inputs:
+                case_id: "{{ variables.case_id }}"
+                alert_id: "{{ variables.alerte_exfiltration }}"
+
+          - name: kit_vuln
+            type: workflow.execute
+            if: "variables.lancer_vuln : oui"
+            on-failure:
+              continue: true
+            with:
+              workflow-id: kit-exploitation-vuln-2
+              inputs:
+                case_id: "{{ variables.case_id }}"
+                alert_id: "{{ variables.alerte_vuln }}"
+
+          - name: kit_phishing
+            type: workflow.execute
+            if: "variables.lancer_phishing : oui"
+            on-failure:
+              continue: true
+            with:
+              workflow-id: kit-phishing-2
+              inputs:
+                case_id: "{{ variables.case_id }}"
+                alert_id: "{{ variables.alerte_phishing }}"
+
+          # Adresses, domaines et fichiers de toutes les alertes, en une recherche
+          - name: chercher_ioc
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }},{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                    should:
+                      - terms: { destination.ip: "${{ variables.ioc_ips | default: '255.255.255.255' | split: ',' }}" }
+                      - terms: { source.ip: "${{ variables.ioc_ips | default: '255.255.255.255' | split: ',' }}" }
+                      - terms: { destination.domain: "${{ variables.domaines | default: 'aucun-domaine' | split: ',' }}" }
+                      - terms: { url.domain: "${{ variables.domaines | default: 'aucun-domaine' | split: ',' }}" }
+                      - terms: { dns.question.name: "${{ variables.domaines | default: 'aucun-domaine' | split: ',' }}" }
+                      - terms: { file.hash.sha256: "${{ variables.empreintes | default: 'aucune-empreinte' | split: ',' }}" }
+                      - terms: { process.hash.sha256: "${{ variables.empreintes | default: 'aucune-empreinte' | split: ',' }}" }
+                    minimum_should_match: 1
+                aggs:
+                  postes: { terms: { field: host.name, size: 5 } }
+                  sources: { terms: { field: source.ip, size: 5 } }
+
+          - name: bilan
+            type: data.set
+            with:
+              bilan_kits: "{% if variables.lancer_compte == 'oui' %}{{ steps.kit_compte.output.niveau | strip | default: 'non renseigné' }}¦Compromission de compte¦{{ steps.kit_compte.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_compte.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_compte.output.machine | strip }}§{% endif %}{% if variables.lancer_malware == 'oui' %}{{ steps.kit_malware.output.niveau | strip | default: 'non renseigné' }}¦Malware¦{{ steps.kit_malware.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_malware.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_malware.output.machine | strip }}§{% endif %}{% if variables.lancer_exfiltration == 'oui' %}{{ steps.kit_exfiltration.output.niveau | strip | default: 'non renseigné' }}¦Exfiltration¦{{ steps.kit_exfiltration.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_exfiltration.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_exfiltration.output.machine | strip }}§{% endif %}{% if variables.lancer_vuln == 'oui' %}{{ steps.kit_vuln.output.niveau | strip | default: 'non renseigné' }}¦Exploitation de vulnérabilité¦{{ steps.kit_vuln.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_vuln.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_vuln.output.machine | strip }}§{% endif %}{% if variables.lancer_phishing == 'oui' %}{{ steps.kit_phishing.output.niveau | strip | default: 'non renseigné' }}¦Phishing¦{{ steps.kit_phishing.output.resume | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_phishing.output.decision | strip | replace: '¦', ' ' | replace: '§', ' ' }}¦{{ steps.kit_phishing.output.machine | strip }}§{% endif %}{% assign n = steps.chercher_ioc.output.hits.total.value | default: 0 %}{% if steps.chercher_ioc.error %}incomplet¦Indicateurs¦recherche des adresses et domaines en erreur¦¦§{% elsif n > 0 %}suspect¦Indicateurs¦{{ n }} évènement(s) avec une adresse, un domaine ou un fichier des alertes, depuis : {% for b in steps.chercher_ioc.output.aggregations.sources.buckets %}{{ b.key }} ({{ b.doc_count }}) {% endfor %}¦¦§{% endif %}"
+              kits_absents: "{% if variables.lancer_compte == 'oui' and steps.kit_compte.error %}`kit-compromission-compte-2` ({{ steps.kit_compte.error.message | default: 'erreur' | strip_newlines | truncate: 120 }}) {% endif %}{% if variables.lancer_malware == 'oui' and steps.kit_malware.error %}`kit-malware-2` ({{ steps.kit_malware.error.message | default: 'erreur' | strip_newlines | truncate: 120 }}) {% endif %}{% if variables.lancer_exfiltration == 'oui' and steps.kit_exfiltration.error %}`kit-exfiltration-2` ({{ steps.kit_exfiltration.error.message | default: 'erreur' | strip_newlines | truncate: 120 }}) {% endif %}{% if variables.lancer_vuln == 'oui' and steps.kit_vuln.error %}`kit-exploitation-vuln-2` ({{ steps.kit_vuln.error.message | default: 'erreur' | strip_newlines | truncate: 120 }}) {% endif %}{% if variables.lancer_phishing == 'oui' and steps.kit_phishing.error %}`kit-phishing-2` ({{ steps.kit_phishing.error.message | default: 'erreur' | strip_newlines | truncate: 120 }}) {% endif %}"
+              alertes_sans_scenario: "{% if variables.alerte_compte == blank and variables.alerte_malware == blank and variables.alerte_exfiltration == blank and variables.alerte_vuln == blank and variables.alerte_phishing == blank %}oui{% else %}non{% endif %}"
+
+          - name: note_utile
+            type: data.set
+            with:
+              a_completer: "{% if variables.kits_absents != blank or variables.alertes_sans_scenario == 'oui' %}oui{% else %}non{% endif %}"
+
+          - name: note_kits
+            type: cases.addComment
+            if: "variables.a_completer : oui"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                ## Analyse à compléter à la main
+                {% if variables.kits_absents != blank %}- Kits en échec (désactivés ou en erreur) : {{ variables.kits_absents }}
+                {% endif %}{% if variables.alertes_sans_scenario == 'oui' %}- Aucun scénario ne correspond aux techniques MITRE de ces alertes.
+                {% endif %}
+
+          # En dernier : une alerte n'est marquee traitee qu'une fois analysee
+          - name: poser_tags
+            type: cases.addTags
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 2s
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              tags: "${{ variables.tags_txt | split: '¦' | uniq }}"
+
+      - name: relire_case
+        type: cases.findCases
+        with:
+          owner: "securitySolution"
+          tags: "defender-incident-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+          perPage: 1
+
+      - name: calcul_synchro
+        type: data.set
+        with:
+          synchro: "{% assign source = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign phrase = source.severity | downcase %}{% if phrase == 'high' %}{% assign cible = 'high' %}{% elsif phrase == 'medium' %}{% assign cible = 'medium' %}{% else %}{% assign cible = 'low' %}{% endif %}{% assign case_lu = steps.relire_case.output.cases[0] %}{% assign a_faire = false %}{% if cible != case_lu.severity %}{% assign a_faire = true %}{% endif %}{% assign titre = 'MDE #' | append: source.alert.incident_id | append: ' - ' | append: source.display_name %}{% if case_lu.title != titre %}{% assign a_faire = true %}{% endif %}{% if source.status == 'resolved' %}{% unless case_lu.tags contains 'defender-resolved' %}{% assign a_faire = true %}{% endunless %}{% endif %}{% if a_faire %}oui{% else %}non{% endif %}"
+          synchro_titre: "{% assign source = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign case_lu = steps.relire_case.output.cases[0] %}{% assign titre = 'MDE #' | append: source.alert.incident_id | append: ' - ' | append: source.display_name %}{% if case_lu.title != titre %}oui{% else %}non{% endif %}"
+
+      - name: synchro_necessaire
+        type: if
+        condition: "variables.synchro : oui"
+        steps:
+          - name: synchro_titre
+            type: cases.setTitle
+            if: "variables.synchro_titre : oui"
             on-failure:
               retry:
                 max-attempts: 3
-                delay: 10s
+                delay: 5s
               continue: true
             with:
-              method: GET
-              path: "/api/endpoint/action/{{ steps.demander_journal.output.data.id }}"
-          - name: maj_journal
-            type: data.set
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              title: "{% assign incident = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}MDE #{{ incident.alert.incident_id }} - {{ incident.display_name }}"
+
+          - name: synchro_sev_high
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high and not steps.relire_case.output.cases[0].severity : high"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
             with:
-              j_fini: "{% assign d = steps.etat_journal.output.data %}{% if d.id == steps.demander_journal.output.data.id and d.isCompleted == true %}{% if d.wasSuccessful == true %}oui{% else %}échec{% endif %}{% else %}non{% endif %}"
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: high
 
-      - name: liste_morceaux
-        type: elasticsearch.search
-        if: "variables.j_fini : oui"
-        on-failure:
-          continue: true
-        with:
-          index: ".fleet-fileds-fromhost-data-endpoint"
-          size: 100
-          track_total_hits: true
-          _source: ["sha2", "last"]
-          query:
-            term:
-              bid: "{{ steps.demander_journal.output.data.id }}.{{ variables.agent_id }}"
+          - name: synchro_sev_medium
+            type: cases.setSeverity
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium and not steps.relire_case.output.cases[0].severity : medium"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: medium
 
-      - name: deposer_morceaux
-        type: foreach
-        if: "variables.j_fini : oui and steps.liste_morceaux.output.hits.total.value > 0"
-        foreach: "${{ steps.liste_morceaux.output.hits.hits }}"
-        iteration-on-failure:
-          continue: true
+          - name: synchro_sev_low
+            type: cases.setSeverity
+            if: "not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : high and not steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.severity : medium and not steps.relire_case.output.cases[0].severity : low"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              severity: low
+
+          - name: fermer_case
+            type: cases.closeCase
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved and consts.fermer_si_resolu : true"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+
+          - name: tag_resolu
+            type: cases.addTags
+            if: "steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              tags: ["defender-resolved"]
+
+          - name: note_synchro
+            type: cases.addComment
+            if: "not steps.trouver_case.output.total : 0 or steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.status : resolved"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.relire_case.output.cases[0].id }}"
+              comment: |
+                {% assign incident_2 = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident -%}
+                ## Case aligné sur Defender
+                - Sévérité : {{ incident_2.severity }}
+                - Statut Defender : {{ incident_2.status }}{% if incident_2.status == 'resolved' %} - {% if consts.fermer_si_resolu %}Case fermé automatiquement{% else %}tag `defender-resolved` ajouté, fermeture à décider par l'analyste{% endif %}{% endif %}
+                {% if incident_2.classification and incident_2.classification != 'unknown' %}- Classification : {{ incident_2.classification }} ({{ incident_2.determination | default: '-' }})
+                {% endif %}
+                _[Exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+      - name: enrichissement
+        type: if
+        condition: "steps.trouver_case.output.total : 0 or variables.nouvelle_alerte : oui"
         steps:
-          - name: morceau
+
+          - name: preparer_depot
             type: data.set
             with:
-              m_numero: "{{ foreach.item._id | split: '.' | last | prepend: '000' | slice: -3, 3 }}"
-              m_sha: "{{ foreach.item._source.sha2 }}"
+              depot_case: "MDE-{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+              depot_racine: "1_identification/{{ 'now' | date: '%Y-%m-%d_%Hh%M', 'UTC' }}-UTC_{{ execution.id | slice: 0, 8 }}"
+              sources: "${{ 'fortinet_fortigate~' | append: consts.index_forti | append: '¦cisco_ise~' | append: consts.index_cisco | append: '¦system.security~' | append: consts.index_endpoint | append: '¦system.system~' | append: consts.index_system | append: '¦windows.forwarded~' | append: consts.index_serveur | append: '¦' | append: consts.index_poste | split: '¦' }}"
 
-          - name: lire_morceau
-            type: elasticsearch.search
-            with:
-              index: ".fleet-fileds-fromhost-data-endpoint"
-              size: 1
-              query:
-                ids:
-                  values: ["{{ foreach.item._id }}"]
-
-          - name: deposer_morceau
+          - name: deposer_defender
             type: http
             connector-id: "connecteur-preuves"
             timeout: 120s
@@ -1212,99 +556,498 @@ steps:
               body:
                 case_id: "{{ variables.depot_case }}"
                 racine: "{{ variables.depot_racine }}"
-                dossier: "{{ variables.depot_racine }}/2_fichiers_copies"
-                nom: "{{ variables.j_nom }}.zip.{{ variables.m_numero }}"
+                dossier: "{{ variables.depot_racine }}/logs_siem"
+                nom: "m365_defender.incident.json"
                 workflow: "{{ workflow.name }}"
                 execution_id: "{{ execution.id }}"
-                commande: "Elastic Defend get-file : {{ variables.j_nom }}, morceau {{ variables.m_numero }}"
-                requete:
-                  action_id: "{{ steps.demander_journal.output.data.id }}"
-                  agent_id: "{{ variables.agent_id }}"
-                  autorise_par: "{{ variables.approbateur }}"
-                contenu_base64: "${{ steps.lire_morceau.output.hits.hits[0]._source.data }}"
+                commande: "GET /{{ consts.defender_incident }}/_search : incident_id = {{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}, @timestamp >= {{ consts.heure }}, un document par alerte, 100 au plus"
+                contenu: "${{ steps.read_defender.output }}"
 
-          - name: noter_morceau
+          - name: noter_defender
             type: data.set
             with:
-              j_deposes: "{% assign rep = steps.deposer_morceau.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign fin = '.zip.' | append: variables.m_numero %}{% if rep.chemin contains fin and rep.chemin contains variables.j_nom and rep.sha256 == variables.m_sha and rep.statut == 'ok' %}{{ variables.j_deposes | plus: 1 }}{% else %}{{ variables.j_deposes }}{% endif %}"
+              preuves: "{% assign rep = steps.deposer_defender.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}m365_defender.incident¦{{ steps.read_defender.output.hits.hits | size }}¦{{ steps.read_defender.output.hits.hits | size }}¦{{ rep.sha256 | default: 'ECHEC' }}§"
 
-      - name: noter_journal
-        type: data.set
-        with:
-          preuves: "{% assign sorties = steps.etat_journal.output.data.outputs %}{% assign contenu = sorties[variables.agent_id].content.contents[0] %}{% assign total = 0 %}{% if variables.j_fini == 'oui' %}{% assign total = steps.liste_morceaux.output.hits.total.value | default: 0 %}{% endif %}{% assign poses = variables.j_deposes | plus: 0 %}{{ variables.preuves }}{{ variables.j_nom }}¦{{ total }} morceau(x)¦{{ poses }} morceau(x)¦{% if variables.j_fini == 'oui' and total > 0 and total == poses %}{{ contenu.sha256 | default: 'copié, empreinte non fournie' }}{% elsif variables.j_fini == 'refusé' %}ECHEC : refusé par Kibana ({{ variables.j_erreur }}){% elsif variables.j_fini == 'échec' %}ECHEC : le poste n'a pas pu copier le fichier{% elsif variables.j_fini == 'non' %}ECHEC : pas fini après 15 min{% elsif total == 0 %}ECHEC : copié dans Elastic, mais morceaux illisibles{% else %}ECHEC : dépôt SMB incomplet{% endif %}§"
+          - name: preserver_sources
+            type: foreach
+            foreach: "${{ variables.sources }}"
+            on-failure:
+              continue: true
+            iteration-on-failure:
+              continue: true
+            steps:
+              - name: source_courante
+                type: data.set
+                with:
+                  source_nom: "{{ foreach.item | split: '~' | first }}"
+                  source_index: "{{ foreach.item | split: '~' | last }}"
 
-  # Filet : chaque journal demandé a sa ligne. Une itération interrompue ne fait plus disparaître une preuve du tableau.
-  - name: journaux_manquants
-    type: data.set
-    with:
-      preuves: "{% assign p = '§' | append: variables.preuves %}{{ variables.preuves }}{% assign noms = variables.j_demandes | split: '¦' %}{% for n in noms %}{% if n != blank %}{% assign cherche = '§' | append: n | append: '¦' %}{% unless p contains cherche %}{{ n }}¦?¦0 morceau(x)¦ECHEC : copie interrompue (erreur de l'API Kibana), voir l'exécution§{% endunless %}{% endif %}{% endfor %}"
+              - name: lire_source
+                type: elasticsearch.request
+                on-failure:
+                  continue: true
+                with:
+                  method: POST
+                  path: "/{{ variables.source_index }}/_search"
+                  body:
+                    track_total_hits: true
+                    size: "${{ consts.preuve_max }}"
+                    sort:
+                      - _score: { order: desc }
+                      - "@timestamp": { order: desc }
+                    query:
+                      bool:
+                        filter:
+                          - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                          - bool:
+                              should:
+                                - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                                - regexp: { host.hostname: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                                - terms: { user.name: "${{ variables.comptes_liste }}" }
+                                - terms: { source.ip: "${{ variables.ips_liste }}" }
+                              minimum_should_match: 1
+                        should:
+                          - terms: { event.code: ["1100", "1102", "104", "4625", "4648", "4672", "4688", "4697", "4698", "4702", "4719", "4720", "4728", "4732", "4740", "4756", "4771", "7045"], boost: 10 }
+                          - distance_feature: { field: "@timestamp", origin: "{{ variables.debut_iso }}", pivot: "1h" }
 
-  - name: deposer_manifeste
-    type: http
-    connector-id: "connecteur-preuves"
-    timeout: 120s
-    on-failure:
-      retry:
-        max-attempts: 3
-        delay: 5s
-      continue: true
-    with:
-      path: "/"
-      method: POST
-      headers:
-        Content-Type: application/json
-      body:
-        case_id: "{{ variables.depot_case }}"
-        racine: "{{ variables.depot_racine }}"
-        dossier: "{{ variables.depot_racine }}"
-        nom: "manifeste.json"
-        workflow: "{{ workflow.name }}"
-        execution_id: "{{ execution.id }}"
-        commande: "Manifeste de la collecte malware sur {{ variables.hote_court }}"
-        requete:
-          action_id: "{{ variables.osquery_id }}"
-        contenu:
-          case_kibana: "{{ inputs.case_id }}"
-          poste: "{{ variables.hote_court }}"
-          agent_id: "{{ variables.agent_id }}"
-          motif: "{{ inputs.motif }}"
-          qualification: "{{ variables.verdict }}"
-          justification: "{{ variables.justification }}"
-          autorise_par: "{{ variables.approbateur }}"
-          autorise_le: "{{ variables.decide_le }}"
-          debut_collecte: "{{ variables.debut_collecte }}"
-          fin_collecte: "{{ 'now' | date: '%Y-%m-%dT%H:%M:%SZ', 'UTC' }}"
-          periode_jours: "{{ variables.jours }}"
-          fichier_suspect: "{{ inputs.fichier }}"
-          journaux_evtx_complets: "{{ variables.veut_bruts }}"
-          reconstituer_un_journal: "cat NOM.zip.??? > NOM.zip, mot de passe elastic ; le SHA-256 ci-dessous est celui du .evtx d'origine"
-          copie_du_fichier: "{{ variables.copie_etat_final }} {{ variables.copie_motif }}"
-          osquery_complet: "{{ variables.osquery_fini }}"
-          questions_en_echec: "{{ variables.nb_questions_echec }}"
-          format_des_lignes: "question¦lignes trouvées¦lignes copiées¦SHA-256 ou état"
-          preuves: "${{ variables.preuves | split: '§' }}"
-          statut_des_requetes: "${{ steps.statut_osquery.output }}"
-          erreurs: "${{ steps.r_erreurs.output }}"
+              - name: deposer_source
+                type: http
+                if: "not steps.lire_source.output.hits.total.value : 0"
+                connector-id: "connecteur-preuves"
+                timeout: 120s
+                on-failure:
+                  retry:
+                    max-attempts: 3
+                    delay: 5s
+                  continue: true
+                with:
+                  path: "/"
+                  method: POST
+                  headers:
+                    Content-Type: application/json
+                  body:
+                    case_id: "{{ variables.depot_case }}"
+                    racine: "{{ variables.depot_racine }}"
+                    dossier: "{{ variables.depot_racine }}/logs_siem"
+                    nom: "{{ variables.source_nom }}.json"
+                    workflow: "{{ workflow.name }}"
+                    execution_id: "{{ execution.id }}"
+                    commande: "POST /{{ variables.source_index }}/_search : @timestamp de {{ variables.debut_iso }} -{{ consts.marge }} a {{ variables.fin_iso }} +{{ consts.marge }} ET (host.name ou host.hostname ~ {{ variables.postes_motif }} OU user.name dans [{{ variables.comptes_liste | join: ', ' }}] OU source.ip dans [{{ variables.ips_liste | join: ', ' }}]), codes Windows sensibles d abord puis evenements les plus proches de {{ variables.debut_iso }}, {{ consts.preuve_max }} au plus"
+                    requete:
+                      track_total_hits: true
+                      size: "${{ consts.preuve_max }}"
+                      sort:
+                        - _score: { order: desc }
+                        - "@timestamp": { order: desc }
+                      query:
+                        bool:
+                          filter:
+                            - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                            - bool:
+                                should:
+                                  - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                                  - regexp: { host.hostname: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                                  - terms: { user.name: "${{ variables.comptes_liste }}" }
+                                  - terms: { source.ip: "${{ variables.ips_liste }}" }
+                                minimum_should_match: 1
+                          should:
+                            - terms: { event.code: ["1100", "1102", "104", "4625", "4648", "4672", "4688", "4697", "4698", "4702", "4719", "4720", "4728", "4732", "4740", "4756", "4771", "7045"], boost: 10 }
+                            - distance_feature: { field: "@timestamp", origin: "{{ variables.debut_iso }}", pivot: "1h" }
+                    contenu: "${{ steps.lire_source.output }}"
 
-  - name: consigner_preuve
-    type: cases.addComment
-    with:
-      case_id: "{{ inputs.case_id }}"
-      comment: |
-        {% assign rep = steps.deposer_manifeste.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign dec = steps.deposer_decision.output %}{% if dec.data %}{% assign dec = dec.data %}{% endif %}## Préservation de la collecte malware : `{{ variables.hote_court }}`
-        {% if variables.preuves contains 'ECHEC' or rep.sha256 == blank or dec.sha256 == blank or rep.statut != 'ok' or dec.statut != 'ok' %}**ATTENTION : au moins un dépôt a échoué.** Les réponses restent dans Osquery > Live queries.{% else %}**Dépôts réussis : fichiers relus sur le partage SMB et identiques.**{% endif %}
+              - name: noter_source
+                type: data.set
+                with:
+                  preuves: "{% assign rep = steps.deposer_source.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign attendu = '/' | append: variables.source_nom | append: '.json' %}{{ variables.preuves }}{{ variables.source_nom }}¦{{ steps.lire_source.output.hits.total.value | default: '-' }}¦{{ steps.lire_source.output.hits.hits | size }}¦{% if steps.lire_source.output.hits.total.value == 0 %}VIDE{% elsif rep.chemin contains attendu %}{{ rep.sha256 }}{% else %}ECHEC{% endif %}§"
 
-        Dossier : `{% if rep.chemin != blank %}{{ rep.chemin | replace: '/manifeste.json', '' }}/{% else %}chemin non confirmé par le récepteur{% endif %}`
+          - name: agents_elastic
+            type: kibana.request
+            if: "variables.a_hote : oui"
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: /api/fleet/agents
+              query:
+                perPage: 100
+                kuery: 'local_metadata.host.hostname : ({{ variables.postes_kuery }})'
 
-        | Preuve | Trouvés | Copiés | SHA-256 |
-        |---|---|---|---|
-        {% assign lignes = variables.preuves | split: '§' %}{% for ligne in lignes %}{% assign c = ligne | split: '¦' %}{% if c[0] != blank %}| {{ c[0] }} | {{ c[1] }} | {{ c[2] }}{% if c[1] != c[2] %} **(incomplet)**{% endif %} | {% assign fin_ligne = c[3] %}{% if fin_ligne == 'VIDE' %}aucun résultat, pas de fichier{% elsif fin_ligne contains 'ECHEC' %}**{{ fin_ligne }}**{% elsif fin_ligne == 'NON CONCLUANT' %}**non concluant** : pas de réponse exploitable{% else %}`{{ fin_ligne }}`{% endif %} |
-        {% endif %}{% endfor %}| décision | - | - | {% if dec.sha256 %}`{{ dec.sha256 }}`{% else %}**ÉCHEC**{% endif %} |
-        | manifeste | - | - | {% if rep.sha256 %}`{{ rep.sha256 }}`{% else %}**ÉCHEC**{% endif %} |
+          - name: collect_identity_entra
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_entra }}"
+              size: 20
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  should:
+                    - terms: { user.email: "${{ variables.upns_liste }}" }
+                    - terms: { user.name: "${{ variables.comptes_liste }}" }
+                  minimum_should_match: 1
 
-        _[Exécution]({{ variables.lien }})_
+          - name: collect_logons
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4624", "4625", "4648", "4740", "4768", "4769", "4771"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                aggs:
+                  par_code: { terms: { field: event.code, size: 10 } }
+                  par_machine: { terms: { field: host.name, size: 60 }, aggs: { echecs: { filter: { terms: { event.code: ["4625", "4771"] } } } } }
+                  par_compte: { terms: { field: user.name, size: 10 } }
+                  par_ip_source: { terms: { field: source.ip, size: 10 } }
 
-  - name: sortie
-    type: workflow.output
-    with:
-      statut: "{% if variables.osquery_fini == 'oui' %}terminee{% else %}incomplete{% endif %}"
+          - name: collect_privileges
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["4672", "4728", "4732", "4756"] }
+                    must_not:
+                      - terms: { user.name: ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "ANONYMOUS LOGON"] }
+                      - wildcard: { user.name: { value: "*$" } }
+                      - prefix: { user.name: { value: "DWM-" } }
+                      - prefix: { user.name: { value: "UMFD-" } }
+                    should:
+                      - terms: { user.name: "${{ variables.comptes_liste }}" }
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                post_filter:
+                  terms: { event.code: ["4728", "4732", "4756"] }
+                aggs:
+                  par_machine: { terms: { field: host.name, size: 60 } }
+                  par_code: { terms: { field: event.code, size: 10 } }
+
+          - name: collect_antiforensic
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_endpoint }},{{ consts.index_system }},{{ consts.index_serveur }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { event.code: ["1100", "1102", "4719", "104"] }
+                    should:
+                      - regexp: { host.name: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                      - term: { host.name: { value: "{{ steps.read_defender.output.hits.hits[0]._source.related.hosts | join: ',' | split: ',' | first }}", case_insensitive: true } }
+                    minimum_should_match: 1
+                post_filter:
+                  terms: { event.code: ["1102", "104"] }
+                aggs:
+                  par_machine: { terms: { field: host.name, size: 60 }, aggs: { effaces: { filter: { terms: { event.code: ["1102", "104"] } } } } }
+                  par_code:
+                    terms: { field: event.code, size: 10 }
+                    aggs:
+                      par_compte: { terms: { field: user.name, size: 5, missing: "-" } }
+                      derniere: { max: { field: "@timestamp" } }
+
+          - name: collect_forti_flux
+            type: elasticsearch.request
+            if: "variables.a_ip : oui"
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 0
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { source.ip: "${{ variables.ips_liste }}" }
+                aggs:
+                  par_ip: { terms: { field: source.ip, size: 60 } }
+                  top_destinations: { terms: { field: destination.ip, size: 10 } }
+                  apres:
+                    filter: { range: { "@timestamp": { gte: "{{ variables.debut_iso }}" } } }
+                    aggs:
+                      rares:
+                        rare_terms: { field: destination.ip, max_doc_count: 5 }
+                        aggs:
+                          ports: { terms: { field: destination.port, size: 5 } }
+                          pays: { terms: { field: destination.geo.country_iso_code, size: 1 } }
+                          actions: { terms: { field: event.action, size: 3 } }
+                          premier: { min: { field: "@timestamp" } }
+                  top_pays: { terms: { field: destination.geo.country_iso_code, size: 10 } }
+                  top_ports: { terms: { field: destination.port, size: 10 } }
+
+          - name: collect_forti_vpn
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/{{ consts.index_forti }}/_search"
+              body:
+                track_total_hits: true
+                size: 10
+                sort:
+                  - "@timestamp": { order: desc }
+                query:
+                  bool:
+                    filter:
+                      - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                      - terms: { fortinet.firewall.action: ["tunnel-up", "tunnel-down"] }
+                    should:
+                      - terms: { fortinet.firewall.xauthuser: "${{ variables.comptes_liste }}" }
+                      - terms: { source.user.name: "${{ variables.comptes_liste }}" }
+                    minimum_should_match: 1
+                aggs:
+                  ip_distantes: { terms: { field: source.ip, size: 10 } }
+                  pays: { terms: { field: source.geo.country_iso_code, size: 10 } }
+
+          - name: collect_cisco_ise
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.index_cisco }}"
+              size: 10
+              sort:
+                - "@timestamp": { order: desc }
+              query:
+                bool:
+                  filter:
+                    - range: { "@timestamp": { gte: "{{ variables.debut_iso }}||-{{ consts.marge }}", lte: "{{ variables.fin_iso }}||+{{ consts.marge }}" } }
+                  should:
+                    - terms: { user.name: "${{ variables.comptes_liste }}" }
+                    - regexp: { host.hostname: { value: "{{ variables.postes_motif }}", case_insensitive: true } }
+                  minimum_should_match: 1
+
+          - name: verdict_deja_pose
+            type: data.set
+            with:
+              verdict_pose: "{% assign valeur = 'verdict-' | append: variables.verdict %}{% if steps.relire_case.output.cases[0].tags contains valeur %}oui{% else %}non{% endif %}"
+
+          - name: tag_verdict
+            type: cases.addTags
+            if: "variables.verdict_pose : non"
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              tags:
+                - "verdict-{{ variables.verdict }}"
+
+          - name: conclure
+            type: data.set
+            with:
+              premiere_analyse: "{% assign sortie_relire_case = steps.relire_case.output.cases[0].description %}{% if steps.trouver_case.output.total == 0 or sortie_relire_case contains 'Analyse automatique en cours' %}oui{% else %}non{% endif %}"
+              conclusion: |-
+                {% assign source = steps.read_defender.output.hits.hits[0]._source %}{% assign preuves = source.m365_defender.incident.alert.evidence %}{% assign hote = variables.hote %}{% assign ip = variables.ip_poste %}{% assign gravite = 'aucun indicateur dans les sources interrogées (non concluant si une source est muette)' %}{% if variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' or variables.echecs != blank %}{% assign gravite = 'INCONNUE, analyse incomplète' %}{% endif %}{% if variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign gravite = 'SUSPECTE' %}{% endif %}{% if variables.bilan_kits contains 'critique¦' %}{% assign gravite = 'CRITIQUE' %}{% endif %}{% if variables.bilan_kits == blank %}{% unless steps.collect_antiforensic.output.hits.hits[0] %}{% if variables.verdict == 'faux_positif_probable' %}{% assign gravite = 'NON ÉVALUÉE, scénarios non lancés' %}{% else %}{% assign gravite = 'NON ÉVALUÉE, aucun scénario abouti' %}{% endif %}{% endunless %}{% endif %}{% if variables.identifie_par == 'titre' %}**Attention : incident retrouvé par le titre de l'alerte seulement** (l'alerte reçue ne donnait aucun identifiant Defender) : vérifier que c'est le bon incident.
+
+                {% endif %}| Gravité estimée par le kit | Sévérité Defender | Classement Defender | Alertes |
+                |---|---|---|---|
+                | **{{ gravite }}**{% if variables.premiere_analyse == 'non' %} (nouvelle alerte){% endif %} | {{ variables.signal_severite }} | {% case variables.verdict %}{% when 'reel' %}confirmé{% when 'faux_positif_probable' %}faux positif probable ({{ variables.signal_classification }}, {{ variables.signal_statut }}){% else %}pas encore classé{% endcase %} | {{ steps.read_defender.output.hits.hits | size }} |
+
+                ### À retenir
+                | Scénario | Niveau | Constat |
+                |---|---|---|
+                {% assign dits = '§' %}{% assign lignes = variables.bilan_kits | split: '§' | uniq %}{% for ligne_txt in lignes %}{% assign candidat = ligne_txt | split: '¦' %}{% assign fait = candidat[2] | split: '` : ' | last %}{% if candidat[1] != blank %}{% unless dits contains fait %}{% assign dits = dits | append: candidat[1] | append: candidat[2] | append: '§' %}| **{{ candidat[1] }}** | {% if candidat[0] == 'contenu' %}aucun indicateur trouvé{% elsif candidat[0] == 'incomplet' or candidat[0] == 'non renseigné' %}**analyse incomplète**{% elsif candidat[0] == 'critique' %}**critique**{% else %}{{ candidat[0] }}{% endif %} | {{ candidat[2] | strip_newlines | replace: '|', '│' }} |
+                {% endunless %}{% endif %}{% endfor %}{% for doc_2 in steps.collect_antiforensic.output.hits.hits %}| **Traces effacées** | **critique** | journal {% if doc_2._source.event.code == '1102' %}Sécurité{% else %}système{% endif %} effacé le {{ doc_2._source['@timestamp'] | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }} sur {{ doc_2._source.host.name }} par `{{ doc_2._source.user.name | default: '-' }}` |
+                {% endfor %}{% assign elements = variables.echecs | split: '¦' | uniq %}{% for element_ec in elements %}{% if element_ec != blank %}| **Échec** | **analyse incomplète** | un scénario a échoué pour « {{ element_ec }} », à relancer (détail dans les commentaires) |
+                {% endif %}{% endfor %}{% if variables.bilan_kits == blank and variables.echecs == blank %}{% if variables.verdict == 'faux_positif_probable' %}| Aucun | non évalué | scénarios **volontairement non lancés** : Defender a classé l'incident en faux positif. À confirmer par un analyste. |
+                {% else %}| Aucun | non évalué | **analyse manuelle nécessaire**. |
+                {% endif %}{% endif %}
+                {% assign decisions = '' %}{% assign cible = '' %}{% for ligne_txt in lignes %}{% assign candidat = ligne_txt | split: '¦' %}{% assign decisions = decisions | append: candidat[3] %}{% if cible == '' and candidat[0] == 'critique' and candidat[4] != blank %}{% assign cible = candidat[4] | downcase %}{% endif %}{% endfor %}{% if cible == '' %}{% assign cible = hote %}{% endif %}{% assign decisions = decisions | split: '~~' | uniq %}{% if decisions[0] != blank and variables.verdict != 'faux_positif_probable' %}### À décider maintenant
+                {% for element_dec in decisions %}{% if element_dec != blank %}- {{ element_dec }}
+                {% endif %}{% endfor %}
+
+                {% endif %}### Périmètre
+                | Élément | Détail |
+                |---|---|
+                | Machines | {% if hote != blank %}{{ variables.machines }}{% else %}aucune dans les alertes{% endif %}{% if variables.machines contains ',' %} (recherches faites sur toutes){% elsif ip != blank %} (recherches faites sur `{{ hote }}`, {{ ip }}){% endif %} |
+                | Comptes | {% if variables.comptes != blank %}{{ variables.comptes }}{% else %}aucun dans les alertes{% endif %} |
+                | Activité vue par Defender | du {{ variables.debut }} au {{ variables.fin }} (heure de Bruxelles) |
+                | Collecte sur le poste | {% if variables.verdict == 'faux_positif_probable' %}Non : faux positif probable.{% elsif variables.bilan_kits contains 'critique¦' or variables.bilan_kits contains 'suspect¦' or steps.collect_antiforensic.output.hits.hits[0] %}{% assign cible_courte = cible | split: '.' | first | downcase %}{% assign agent_vu = '' %}{% assign statut_agent = '' %}{% for agent in steps.agents_elastic.output.items %}{% assign nom_court = agent.local_metadata.host.hostname | split: '.' | first | downcase %}{% if nom_court == cible_courte and statut_agent != 'online' %}{% assign agent_vu = cible %}{% assign statut_agent = agent.status %}{% endif %}{% endfor %}{% assign demandes = '' %}{% for agent in steps.relire_case.output.cases[0].tags %}{% if agent contains 'kf-collecte-' %}{% assign nom_court = agent | remove: 'kf-collecte-' %}{% unless nom_court contains '-fichier' %}{% if demandes != '' %}{% assign demandes = demandes | append: ', ' %}{% endif %}{% assign scenario = nom_court | split: '-' | first %}{% assign connus = '¦malware¦phishing¦compte¦exfiltration¦vulnerabilite¦' %}{% assign scenario_cle = '¦' | append: scenario | append: '¦' %}{% if connus contains scenario_cle %}{% assign prefixe = scenario | append: '-' %}{% assign nom_court = nom_court | remove_first: prefixe %}{% assign demandes = demandes | append: '`' | append: nom_court | append: '` (' | append: scenario | append: ')' | replace: '(vulnerabilite)', '(vulnérabilité)' %}{% else %}{% assign demandes = demandes | append: '`' | append: nom_court | append: '`' %}{% endif %}{% endunless %}{% endif %}{% endfor %}{% if demandes != '' %}Demandée sur {{ demandes }}{% elsif cible == blank %}Aucune machine dans l'alerte : identifier le poste avant toute collecte.{% elsif agent_vu == cible %}Possible sur `{{ cible }}` (agent Elastic {% if statut_agent == 'online' %}en ligne{% else %}**{{ statut_agent }}**{% endif %}) : à lancer à la main.{% elsif steps.agents_elastic.error or cible != hote %}À faire sur `{{ cible }}` : agent Elastic non vérifié.{% else %}Impossible sur `{{ cible }}` : aucun agent Elastic.{% endif %}{% elsif variables.bilan_kits == blank or variables.echecs != blank or variables.bilan_kits contains 'incomplet¦' or variables.bilan_kits contains 'non renseigné¦' %}À décider : analyse incomplète.{% else %}Non proposée : aucun indicateur.{% endif %} |
+
+                _{{ now | date: '%d/%m/%Y %H:%M:%S', 'Europe/Brussels' }} · [Incident Defender]({{ source.m365_defender.incident.alert.incident_web_url.original }}) · [Exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+          - name: ecrire_conclusion
+            type: cases.updateCase
+            if: "variables.premiere_analyse : oui"
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 2s
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              updates:
+                description: "{{ variables.conclusion }}"
+
+          - name: conclusion_a_commenter
+            type: data.set
+            with:
+              a_commenter: "{% if variables.premiere_analyse == 'non' or steps.ecrire_conclusion.error %}oui{% else %}non{% endif %}"
+
+          - name: synthese_enrichissement
+            type: cases.addComment
+            if: "variables.a_commenter : oui"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% if variables.premiere_analyse == 'non' %}## Mise à jour : nouvelle alerte dans cet incident
+                _La conclusion du haut du Case n'est pas réécrite : lire les deux._
+                {% else %}## Conclusion
+                {% endif %}
+                {{ variables.conclusion }}
+
+          - name: synthese_defender
+            type: cases.addComment
+            on-failure:
+              fallback:
+                - name: synthese_defender_secours
+                  type: cases.addComment
+                  with:
+                    case_id: "{{ variables.case_id }}"
+                    comment: |
+                      ## Synthèse Defender refusée par Kibana (sans doute trop longue)
+                      _[Résultats complets]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+              continue: true
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% assign incident_2 = steps.read_defender.output.hits.hits[0]._source.m365_defender.incident %}{% assign total_af = 0 %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_code.buckets %}{% assign total_af = total_af | plus: groupe.doc_count %}{% endfor %}{% assign total_pr = 0 %}{% for groupe in steps.collect_privileges.output.aggregations.par_code.buckets %}{% assign total_pr = total_pr | plus: groupe.doc_count %}{% endfor %}## Synthèse Defender et enrichissement
+                **Verdict Defender : {% case variables.verdict %}{% when 'reel' %}réel{% when 'faux_positif_probable' %}faux positif probable{% else %}à vérifier{% endcase %}** - sévérité `{{ variables.signal_severite }}`, statut `{{ variables.signal_statut }}`, classement `{{ variables.signal_classification }}`
+
+                | Alerte | Sévérité | Menace | Action | MITRE |
+                |---|---|---|---|---|
+                {% for doc in steps.read_defender.output.hits.hits %}{% assign alerte = doc._source.m365_defender.incident.alert %}| {{ alerte.title | replace: '|', '/' | strip_newlines }} | {{ alerte.severity | default: '-' }} | {{ alerte.threat_display_name | default: '-' | replace: '|', '/' | strip_newlines }} | {{ doc._source.event.action | join: ', ' | default: '-' }} | {{ doc._source.threat.technique.subtechnique.id | default: doc._source.threat.technique.id | join: ', ' | default: '-' }} |
+                {% endfor %}
+                {% if variables.hote == blank %}**Aucune machine dans l'alerte** : recherches par le compte seulement, un « 0 » ne prouve rien.
+
+                {% elsif variables.machines contains ',' %}**Plusieurs machines dans l'incident** : chiffres cumulés, détail par machine plus bas.
+
+                {% endif %}| Source | Résultats | L'essentiel |
+                |---|---|---|
+                | Connexions | {% if steps.collect_logons.error %}**erreur**{% else %}{{ steps.collect_logons.output.hits.total.value | default: 0 }}{% endif %} | {% for groupe in steps.collect_logons.output.aggregations.par_code.buckets %}{% unless forloop.first %}, {% endunless %}{{ groupe.doc_count }} {% case groupe.key %}{% when '4624' %}réussie(s){% when '4625' %}échec(s){% when '4648' %}avec les identifiants d'un autre compte{% when '4740' %}**verrouillage(s)**{% when '4771' %}échec(s) Kerberos{% when '4768' %}ticket(s) Kerberos{% when '4769' %}ticket(s) de service{% else %}{{ groupe.key }}{% endcase %}{% else %}-{% endfor %}{% if steps.collect_logons.output.aggregations.par_compte.buckets[0] %} ; comptes : {% for groupe in steps.collect_logons.output.aggregations.par_compte.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% endif %}{% if steps.collect_logons.output.aggregations.par_ip_source.buckets[0] %} ; depuis : {% for groupe in steps.collect_logons.output.aggregations.par_ip_source.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% endif %} |
+                | Privilèges et groupes | {% if steps.collect_privileges.error %}**erreur**{% else %}{{ total_pr }}{% endif %} | {% for groupe in steps.collect_privileges.output.aggregations.par_code.buckets %}{% unless forloop.first %}, {% endunless %}{{ groupe.doc_count }} {% case groupe.key %}{% when '4672' %}session(s) avec privilèges{% else %}ajout(s) à un groupe{% endcase %}{% else %}-{% endfor %}{% for doc in steps.collect_privileges.output.hits.hits limit: 3 %}{% if forloop.first %} ; {% else %}, {% endif %}`{{ doc._source.group.name | default: doc._source.winlog.event_data.TargetUserName | default: '-' }}` par {{ doc._source.user.name | default: '-' }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}){% endfor %} |
+                | Traces et audit | {% if steps.collect_antiforensic.error %}**erreur**{% else %}{{ total_af }}{% endif %} | {% for doc in steps.collect_antiforensic.output.hits.hits %}**journal effacé** sur {{ doc._source.host.name | split: '.' | first | default: '-' }} par {{ doc._source.user.name | default: '-' }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}) ; {% endfor %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_code.buckets %}{% if groupe.key == '4719' %}audit modifié {{ groupe.doc_count }} fois par {% for groupe in groupe.par_compte.buckets limit: 3 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %} ; {% elsif groupe.key == '1100' %}journalisation arrêtée {{ groupe.doc_count }} fois (normal au redémarrage){% endif %}{% else %}-{% endfor %} |
+                | Réseau (FortiGate) | {% if variables.a_ip == 'non' %}non recherché (pas d'IP){% else %}{% if steps.collect_forti_flux.error %}**erreur**{% else %}{{ steps.collect_forti_flux.output.hits.total.value | default: 0 }}{% endif %}{% endif %} | {% if steps.collect_forti_flux.output.aggregations.top_destinations.buckets[0] %}vers : {% for groupe in steps.collect_forti_flux.output.aggregations.top_destinations.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %}{% if steps.collect_forti_flux.output.aggregations.top_pays.buckets[0] %} ; pays : {% for groupe in steps.collect_forti_flux.output.aggregations.top_pays.buckets limit: 10 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% endif %} ; ports : {% for groupe in steps.collect_forti_flux.output.aggregations.top_ports.buckets limit: 10 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% if steps.collect_forti_flux.output.aggregations.apres.rares.buckets[0] %} ; **peu contactées après l'alerte** : {% for groupe in steps.collect_forti_flux.output.aggregations.apres.rares.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% if groupe.pays.buckets[0] %} ({{ groupe.pays.buckets[0].key }}){% endif %}{% endfor %}{% assign nb_rares = steps.collect_forti_flux.output.aggregations.apres.rares.buckets | size %}{% if nb_rares > 5 %} et {{ nb_rares | minus: 5 }} autre(s){% endif %}{% endif %}{% else %}-{% endif %} |
+                | VPN | {% if steps.collect_forti_vpn.error %}**erreur**{% else %}{{ steps.collect_forti_vpn.output.hits.total.value | default: 0 }}{% endif %} | {% if steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets[0] %}depuis {% for groupe in steps.collect_forti_vpn.output.aggregations.ip_distantes.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }} ({{ groupe.doc_count }}){% endfor %} ; pays : {% for groupe in steps.collect_forti_vpn.output.aggregations.pays.buckets limit: 5 %}{% unless forloop.first %}, {% endunless %}{{ groupe.key }}{% endfor %}{% else %}-{% endif %} |
+                | Cisco ISE | {% if steps.collect_cisco_ise.error %}**erreur**{% else %}{{ steps.collect_cisco_ise.output.hits.total.value | default: 0 }}{% endif %} | {% for doc in steps.collect_cisco_ise.output.hits.hits limit: 3 %}{% unless forloop.first %}, {% endunless %}{{ doc._source.user.name }} sur {{ doc._source.host.hostname }} : {{ doc._source.event.outcome }} ({{ doc._source['@timestamp'] | date: '%d/%m %H:%M:%S', 'Europe/Brussels' }}){% else %}-{% endfor %} |
+                | Entra ID | {% if steps.collect_identity_entra.error %}**erreur**{% else %}{{ steps.collect_identity_entra.output.hits.total.value | default: 0 }}{% endif %} | {% assign vu = '¦' %}{% assign nombre = 0 %}{% for doc in steps.collect_identity_entra.output.hits.hits %}{% assign utilisateur = doc._source.user %}{% assign candidat = utilisateur.name | default: utilisateur.email | append: '¦' %}{% assign donnee = '¦' | append: candidat %}{% unless vu contains donnee %}{% assign vu = vu | append: candidat %}{% if nombre > 0 %} ; {% endif %}{% assign nombre = nombre | plus: 1 %}{{ utilisateur.full_name | default: utilisateur.name | default: '-' }}, compte actif : {{ utilisateur.enabled | default: '-' }}{% endunless %}{% endfor %}{% if nombre == 0 %}-{% endif %} |
+                | Agent Elastic | {% if variables.hote == blank %}non recherché{% else %}{% if steps.agents_elastic.error %}**erreur**{% else %}{{ steps.agents_elastic.output.items | size | default: 0 }}{% endif %}{% endif %} | {% for agent_2 in steps.agents_elastic.output.items %}{{ agent_2.local_metadata.host.hostname }} : {{ agent_2.status }} {% else %}-{% endfor %} |
+
+                {% if variables.machines contains ',' %}### Par machine
+                | Machine | IP | Connexions | Échecs | Privilèges et groupes | Journaux effacés | Réseau | Agent Elastic |
+                |---|---|---|---|---|---|---|---|
+                {% assign liste = variables.postes_ip | split: '¦' %}{% for element_l in liste limit: 30 %}{% assign marque = element_l | split: '~' | first %}{% assign indice = element_l | split: '~' | slice: 1, 1 | first %}{% if marque != blank %}| {{ marque }} | {% assign ip_liste = indice | split: ',' %}{% if indice == ',' or indice == blank %}-{% else %}{% for element_il in ip_liste %}{% if element_il != blank %}{{ element_il }} {% endif %}{% endfor %}{% endif %} | {% assign nombre = 0 %}{% for groupe in steps.collect_logons.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_logons.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.echecs.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_privileges.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }} | {% assign nombre = 0 %}{% for groupe in steps.collect_antiforensic.output.aggregations.par_machine.buckets %}{% assign nom_court = groupe.key | split: '.' | first | downcase %}{% if nom_court == marque %}{% assign nombre = nombre | plus: groupe.effaces.doc_count %}{% endif %}{% endfor %}{% if nombre > 0 %}**{{ nombre }}**{% else %}0{% endif %} | {% if indice == ',' or indice == blank %}non recherché{% else %}{% assign nombre = 0 %}{% for groupe in steps.collect_forti_flux.output.aggregations.par_ip.buckets %}{% assign nom_court = ',' | append: groupe.key | append: ',' %}{% if indice contains nom_court %}{% assign nombre = nombre | plus: groupe.doc_count %}{% endif %}{% endfor %}{{ nombre }}{% endif %} | {% assign phrase = 'aucun' %}{% for agent in steps.agents_elastic.output.items %}{% assign nom_court_2 = agent.local_metadata.host.hostname | split: '.' | first | downcase %}{% if nom_court_2 == marque and phrase != 'online' %}{% assign phrase = agent.status %}{% endif %}{% endfor %}{{ phrase }} |
+                {% endif %}{% endfor %}
+                Une machine à 0 partout n'envoie peut-être pas ses journaux : ce n'est pas la preuve qu'elle est saine.
+
+                {% endif %}_Recherche : {{ consts.marge }} avant et après l'activité ({{ variables.debut }} - {{ variables.fin }}). [Requêtes et résultats]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
+
+          - name: lire_rapports
+            type: kibana.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/api/cases/{{ variables.case_id }}/comments/_find?perPage=100&sortOrder=asc"
+
+          - name: preserver_preuves
+            type: http
+            connector-id: "connecteur-preuves"
+            timeout: 120s
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 5s
+              continue: true
+            with:
+              path: "/"
+              method: POST
+              headers:
+                Content-Type: application/json
+              body:
+                case_id: "{{ variables.depot_case }}"
+                racine: "{{ variables.depot_racine }}"
+                dossier: "{{ variables.depot_racine }}"
+                nom: "synthese.json"
+                workflow: "{{ workflow.name }}"
+                execution_id: "{{ execution.id }}"
+                commande: "Synthese des recherches du workflow {{ workflow.name }}, fenetre {{ variables.debut_iso }} a {{ variables.fin_iso }}, marge {{ consts.marge }}"
+                contenu:
+                  case_kibana: "{{ variables.case_id }}"
+                  incident_defender: "{{ steps.read_defender.output.hits.hits[0]._source.m365_defender.incident.alert.incident_id }}"
+                  execute_par: "{{ execution.executedBy }}"
+                  machines: "{{ variables.machines }}"
+                  comptes: "{{ variables.comptes }}"
+                  ips: "{{ variables.ips }}"
+                  domaines: "{{ variables.domaines }}"
+                  empreintes: "{{ variables.empreintes }}"
+                  verdict_socle: "{{ variables.verdict }}"
+                  bilan_kits: "{{ variables.bilan_kits }}"
+                  conclusion: "{{ variables.conclusion }}"
+                  sources_consultees: "${{ variables.preuves | split: '§' }}"
+                  rapports_case: "${{ steps.lire_rapports.output }}"
+                  resultats:
+                    agents_elastic: "${{ steps.agents_elastic.output }}"
+                    identite_entra: "${{ steps.collect_identity_entra.output }}"
+                    logons: "${{ steps.collect_logons.output }}"
+                    privileges: "${{ steps.collect_privileges.output }}"
+                    antiforensic: "${{ steps.collect_antiforensic.output }}"
+                    forti_flux: "${{ steps.collect_forti_flux.output }}"
+                    forti_vpn: "${{ steps.collect_forti_vpn.output }}"
+                    cisco_ise: "${{ steps.collect_cisco_ise.output }}"
+
+          - name: consigner_preuve
+            type: cases.addComment
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |
+                {% assign rep = steps.preserver_preuves.output %}{% if rep.data %}{% assign rep = rep.data %}{% endif %}{% assign synthese_sha = rep.sha256 | default: 'ECHEC' %}{% assign lignes = variables.preuves | split: '§' %}## Préservation des preuves
+                {% if variables.preuves contains 'ECHEC' or synthese_sha == 'ECHEC' %}**ATTENTION : au moins un dépôt a échoué.** Les lignes en échec ne sont PAS préservées hors d'Elastic : relancer l'analyse ou les exporter à la main.{% else %}**Dépôts réussis : fichiers relus sur le partage SMB et identiques.**{% endif %}{% assign tronque = false %}{% for ligne in lignes %}{% assign c = ligne | split: '¦' %}{% if c[0] != blank and c[1] != c[2] %}{% assign tronque = true %}{% endif %}{% endfor %}{% if tronque %} **Attention : certaines sources ne sont copiées qu'en partie** (voir « incomplet »).{% endif %}
+
+                Dossier : `prod/{{ variables.depot_case }}/{{ variables.depot_racine }}/`
+
+                | Source | Trouvés | Copiés | SHA-256 |
+                |---|---|---|---|
+                {% for ligne in lignes %}{% assign c = ligne | split: '¦' %}{% if c[0] != blank %}| {{ c[0] }} | {{ c[1] }} | {{ c[2] }}{% if c[1] != c[2] %} **(incomplet)**{% endif %} | {% if c[3] == 'ECHEC' %}**ÉCHEC**{% elsif c[3] == 'VIDE' %}aucun évènement, pas de fichier{% else %}`{{ c[3] }}`{% endif %} |
+                {% endif %}{% endfor %}| synthèse | - | - | {% if synthese_sha == 'ECHEC' %}**ÉCHEC**{% else %}`{{ synthese_sha }}`{% endif %} |
+
+                _{{ consts.preuve_max }} évènements max par source. [Exécution]({{ kibanaUrl }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }}&tab=executions)_
